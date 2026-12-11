@@ -9,11 +9,18 @@ cualquier Android 11 o más nuevo con procesador ARM de 64 bits.
 | Escena | Foto | Video |
 |---|---|---|
 | ☀ Auto | Foto normal del procesador de la cámara, flash, temporizador | Video normal |
-| 🐞 Insectos | Enfoque cercano, contorno rojo de nitidez, zoom 2×, ráfaga y 1/500 s para congelar | Enfoque cercano y contorno |
+| 🐞 Insectos | Enfoque cercano, contorno de nitidez, zoom 2×, ráfaga y 1/500 s para congelar | Enfoque cercano y contorno |
+| 🔬 Macro | Lente macro (si el sistema la deja) o zoom 2×, 4 tomas con detalle, apilado de enfoque | Enfoque cercano y contorno |
+| 🌿 Plantas | Verdes vivos, textura de hojas, apilado de enfoque para flores | Perfil vivo |
 | 🌙 Luna | Exposición automática para la luna, enfoque a infinito, zoom 4×, apila 10 tomas y realza cráteres | Exposición para la luna |
 | 🌅 Atardecer | Apila 6 tomas a −1 EV: cielo sin quemar y sombras rescatadas, colores cálidos | Balance cálido y −0.7 EV |
 | 🌃 Anochecer | Apila 8–12 tomas alineadas (más largas si detecta tripié): menos ruido, más luz | Más luz y menos ruido |
-| 🎯 Pro | ISO, velocidad, enfoque, balance de blancos y EV manuales | Lo mismo en video |
+| 🐟 Acuático | Balance propio que recupera el rojo, 4 tomas a 1/125 s | Balance corregido en vivo |
+| 🎯 Pro | ISO/velocidad con prioridad, enfoque, Kelvin, perfiles, RAW (DNG), horquillado, intervalómetro | Lo mismo en video |
+
+Antes de cada foto la cámara enfoca y espera la confirmación. Enfoque manual ⌖ con lupa en cualquier
+escena, HDR en Auto, foto 4:3 o 16:9, ráfaga manteniendo el obturador, autoprueba y registro en
+Ajustes ▸ Diagnóstico.
 
 Además: zoom con pellizco y botones de lente, toque para enfocar (mantener = bloqueo AE/AF),
 barra de exposición, cuadrícula, nivel del horizonte, histograma, cebra, sugerencia automática de
@@ -47,7 +54,10 @@ cargo test --release             # pruebas del apilado, EXIF y versiones (en la 
 
 - `src/camera.rs` — Camera2 NDK: capacidades, sesión, pedidos (enfoque, exposición, zoom...).
 - `src/gfx.rs` — EGL/GLES: vista previa sin copias (AHardwareBuffer → textura), contorno y cebra.
-- `src/imaging.rs` — alineación y apilado multi-toma, curvas de tono (Rust puro, con pruebas).
+- `src/imaging.rs` — alineación y apilado multi-toma, apilado de enfoque, recetas por escena (Rust puro, con pruebas).
+- `src/color.rs` — balance en Kelvin con las matrices del sensor y curvas de perfil (con pruebas).
+- `src/dng.rs` — escritor de RAW DNG (con pruebas).
+- `src/logbuf.rs` — registro en memoria para la pantalla de diagnóstico.
 - `src/stacker.rs` — hilo que junta las tomas YUV y comprime a JPEG con el codificador del sistema.
 - `src/recorder.rs` — video: MediaCodec + AAudio + AMediaMuxer, pausa, timelapse, cámara lenta.
 - `src/app.rs` / `src/ui.rs` — lógica y pantalla (egui).

@@ -4,7 +4,7 @@
 use crate::bus::{AppEvent, Bus};
 use crate::camera::{YuvReader, YuvSink};
 use crate::exif::{self, ExifInfo};
-use crate::imaging::{Recipe, Rgba, Stacker, Yuv};
+use crate::imaging::{FocusStacker, FrameStat, Recipe, Rgba, Stacker, Yuv};
 use crate::storage::Saver;
 use ndk_sys as ffi;
 use std::ffi::{c_int, c_void};
@@ -13,7 +13,17 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+/// Cómo se juntan las tomas.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StackMode {
+    /// Misma toma varias veces: menos ruido y más rango.
+    Merge,
+    /// Distintas distancias de enfoque: todo nítido.
+    Focus,
+}
+
 pub struct StackJob {
+    pub mode: StackMode,
     pub frames: usize,
     pub recipe: Recipe,
     pub exif: ExifInfo,
@@ -141,7 +151,10 @@ fn worker(jobs: Receiver<StackJob>, tokens: Receiver<()>, bus: Bus, saver: Saver
 
 fn run_job(job: &StackJob, tokens: &Receiver<()>, bus: &Bus, saver: &Saver) -> bool {
     let started = Instant::now();
-    let mut stacker = Stacker::new(job.recipe, job.frames.min(3));
+    let mut engine = match job.mode {
+        StackMode::Merge => Engine::Merge(Box::new(Stacker::new(job.recipe, job.frames.min(3)))),
+        StackMode::Focus => Engine::Focus(Box::new(FocusStacker::new(job.recipe))),
+    };
     let mut got = 0usize;
     bus.send(AppEvent::StackProgress { done: 0, total: job.frames });
     while got < job.frames && started.elapsed() < job.timeout {
@@ -159,7 +172,7 @@ fn run_job(job: &StackJob, tokens: &Receiver<()>, bus: &Bus, saver: &Saver) -> b
             }
         }
         for f in batch {
-            stacker.push(f);
+            engine.push(f);
             got += 1;
             bus.send(AppEvent::StackProgress { done: got, total: job.frames });
         }
@@ -168,8 +181,8 @@ fn run_job(job: &StackJob, tokens: &Receiver<()>, bus: &Bus, saver: &Saver) -> b
         bus.send(AppEvent::Error("No llegaron las tomas de la cámara. Intenta de nuevo.".into()));
         return false;
     }
-    let stats = stacker.stats.clone();
-    let Some(img) = stacker.finish() else { return false };
+    let stats = engine.stats();
+    let Some(img) = engine.finish() else { return false };
     log::info!(
         "Apilado: {got} tomas en {:?}; desplazamientos {:?}",
         started.elapsed(),
@@ -183,4 +196,30 @@ fn run_job(job: &StackJob, tokens: &Receiver<()>, bus: &Bus, saver: &Saver) -> b
     let bytes = exif::insert_exif(&jpeg, &job.exif);
     saver.save_photo(job.name.clone(), bytes, job.date_ms);
     true
+}
+
+enum Engine {
+    Merge(Box<Stacker>),
+    Focus(Box<FocusStacker>),
+}
+
+impl Engine {
+    fn push(&mut self, f: Yuv) {
+        match self {
+            Engine::Merge(s) => s.push(f),
+            Engine::Focus(s) => s.push(f),
+        }
+    }
+    fn stats(&self) -> Vec<FrameStat> {
+        match self {
+            Engine::Merge(s) => s.stats.clone(),
+            Engine::Focus(s) => s.stats.clone(),
+        }
+    }
+    fn finish(self) -> Option<Rgba> {
+        match self {
+            Engine::Merge(s) => (*s).finish(),
+            Engine::Focus(s) => (*s).finish(),
+        }
+    }
 }

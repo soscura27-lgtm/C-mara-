@@ -4,9 +4,11 @@
 use crate::android;
 use crate::bus::{AppEvent, Bus};
 use crate::camera::{
-    self, Af, CamInfo, CameraCtl, Controls, JpegSink, PipelineCfg, PreviewBuf, Purpose, Shared, Still,
-    YuvReader, YuvSink, val,
+    self, Af, CamInfo, CameraCtl, Controls, PipelineCfg, PreviewBuf, Purpose, Shared, Sinks, Still,
+    YuvReader, val,
 };
+use crate::color::Profile;
+use crate::dng::DngInfo;
 use crate::exif::ExifInfo;
 use crate::gfx::{Gfx, PreviewStyle};
 use crate::imaging::Recipe;
@@ -14,8 +16,8 @@ use crate::input::TouchInput;
 use crate::recorder::{RecordCfg, Recorder};
 use crate::sensors::Sensors;
 use crate::settings::{Capture, Flash, PhotoRes, Scene, Settings, VideoKind};
-use crate::stacker::{StackJob, StackWorker};
-use crate::storage::{JpegReceiver, Saver, Stamp};
+use crate::stacker::{StackJob, StackMode, StackWorker};
+use crate::storage::{JpegReceiver, RawReceiver, Saver, Stamp};
 use crate::update::{UpdState, Updater};
 use android_activity::input::{InputEvent, KeyAction, KeyEvent, Keycode};
 use android_activity::ndk::native_window::NativeWindow;
@@ -38,16 +40,67 @@ pub enum Perm {
 pub enum Screen {
     Camera,
     Settings,
+    Diagnostics,
+}
+
+/// Qué foto se toma al terminar de enfocar.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Plan {
+    Single,
+    Burst(usize),
+    Bracket(u8),
+    Stack,
+    FocusStack,
+    Hold,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AfPrep {
+    None,
+    /// Ya estaba enfocado (continuo): solo bloquear.
+    Lock,
+    /// Barrido completo de enfoque.
+    Scan,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Shot {
     Idle,
-    Countdown { until: Instant, total: u8 },
-    Precapture { since: Instant, count: usize, af_locked: bool },
-    Capturing { since: Instant, remaining: usize },
-    Stacking { since: Instant, done: usize, total: usize },
+    Countdown {
+        until: Instant,
+        total: u8,
+    },
+    /// Enfocando / midiendo el flash antes de disparar.
+    /// `trig0`: disparos de enfoque y de flash confirmados antes de pedir los nuestros.
+    Prepare {
+        since: Instant,
+        seq0: u64,
+        trig0: (u32, u32),
+        af: bool,
+        ae: bool,
+        plan: Plan,
+        unlock: bool,
+    },
+    Capturing {
+        since: Instant,
+        remaining: usize,
+    },
+    Stacking {
+        since: Instant,
+        done: usize,
+        total: usize,
+    },
 }
+
+#[derive(Clone, Copy, Debug)]
+pub struct HoldState {
+    pub taken: u32,
+    pub inflight: u32,
+    unlock: bool,
+}
+
+const HOLD_MAX: u32 = 60;
+const FOCUS_STACK_FRAMES: usize = 8;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Focus {
@@ -57,6 +110,8 @@ pub struct Focus {
     pub stream: (f32, f32),
     pub at: Instant,
     pub locked: bool,
+    /// Disparos de enfoque confirmados antes de este toque (para no mostrar un estado viejo).
+    pub trig0: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -66,14 +121,66 @@ pub enum ProParam {
     Focus,
     Awb,
     Ev,
+    Profile,
+    More,
 }
 
+/// Balance de blancos elegido en Pro.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Wb {
+    Auto,
+    Preset(u8),
+    Kelvin(u32),
+}
+
+/// Modo Pro: cada valor en automático (None) o fijo. Si solo uno es fijo, la app calcula el otro
+/// (prioridad a la velocidad o al ISO) con su propio medidor de luz.
 #[derive(Clone, Copy, Debug)]
 pub struct Pro {
-    pub manual: Option<(i64, i32)>,
-    pub focus: Option<f32>,
-    pub awb: u8,
+    pub iso: Option<i32>,
+    pub shutter: Option<i64>,
+    pub wb: Wb,
     pub param: ProParam,
+    /// Exposición total medida (tiempo en ns × ISO) para la prioridad.
+    pub product: f64,
+}
+
+/// Una prueba de la autoprueba.
+#[derive(Clone, Debug)]
+pub struct TestCase {
+    pub label: String,
+    pub capture: Capture,
+    pub scene: Scene,
+    pub state: TestState,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum TestState {
+    Pending,
+    Running,
+    Ok(String),
+    Failed(String),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum TestPhase {
+    /// Esperando a que la cámara esté lista con la escena de la prueba.
+    Prepare { since: Instant },
+    /// Ya se disparó; esperando que se guarde.
+    Shoot { since: Instant },
+    /// Grabando video de prueba.
+    Recording { since: Instant },
+}
+
+pub struct SelfTest {
+    pub cases: Vec<TestCase>,
+    pub idx: usize,
+    phase: TestPhase,
+    saved: usize,
+    frames_at_start: u64,
+    pub started: Instant,
+    restore: Settings,
+    error: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -117,10 +224,19 @@ pub enum Action {
     RequestPermission,
     AcceptSuggestion(Scene),
     DismissSuggestion(Scene),
-    ProManual(Option<(i64, i32)>),
-    ProFocus(Option<f32>),
-    ProAwb(u8),
+    ProIso(Option<i32>),
+    ProShutter(Option<i64>),
+    ManualFocus(Option<f32>),
+    ProWb(Wb),
     ProParam(ProParam),
+    SetProfile(Profile),
+    HoldBurst(bool),
+    StartInterval,
+    StopInterval,
+    OpenDiagnostics,
+    StartSelfTest,
+    StopSelfTest,
+    ClearLog,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -129,6 +245,7 @@ struct PipeKey {
     preview: (i32, i32),
     still: Still,
     encoder: bool,
+    raw: Option<(i32, i32)>,
 }
 
 /// Distribución de la pantalla (en puntos de egui).
@@ -161,6 +278,8 @@ pub struct App {
     pub sensors: Sensors,
     _saver: Saver,
     jpeg: Arc<JpegReceiver>,
+    rawr: Arc<RawReceiver>,
+    sinks: Sinks,
     pub stackw: StackWorker,
     yuv: Option<Arc<YuvReader>>,
     pub updater: Updater,
@@ -177,8 +296,34 @@ pub struct App {
     pub selected_cam: Option<usize>,
     pub zoom: f32,
     pub focus: Option<Focus>,
+    /// Enfoque manual (dioptrías; 0 = infinito), en cualquier escena.
+    pub mf: Option<f32>,
+    /// Última vez que se movió el enfoque manual (muestra contorno y lupa).
+    pub mf_at: Option<Instant>,
     pub ev: i32,
     pub pro: Pro,
+    /// Intervalómetro: próxima foto y cuántas lleva.
+    pub interval: Option<(Instant, u32)>,
+    /// Ráfaga mientras se mantiene el obturador.
+    pub hold: Option<HoldState>,
+    pub hold_ended: Option<Instant>,
+    /// Desde cuándo se mantiene presionado el obturador (lo maneja la interfaz).
+    pub shutter_down: Option<Instant>,
+    pub hold_requested: bool,
+    /// Cuándo mostrar la explicación del contorno de enfoque.
+    pub legend_at: Option<Instant>,
+    /// Escena que ya se desplazó a la vista en la fila de escenas.
+    pub scene_scrolled: Option<Scene>,
+    /// Barrido de enfoque antes del disparo (el pedido continuo usa enfoque normal).
+    af_scan: bool,
+    /// Barra de enfoque manual visible.
+    pub mf_panel: bool,
+    /// Balance propio bajo el agua (ganancias R, G, G, B).
+    uw_gains: Option<[f32; 4]>,
+    /// Archivos guardados durante la autoprueba (para borrarlos al final).
+    test_media: Vec<GlobalRef>,
+    pub selftest: Option<SelfTest>,
+    pub last_test: Vec<TestCase>,
     pub moon_exp: i64,
     pub shot: Shot,
     preview: Option<PreviewBuf>,
@@ -211,7 +356,9 @@ impl App {
         let settings = settings_path.as_deref().map(Settings::load).unwrap_or_default();
         let saver = Saver::spawn(bus.clone());
         let jpeg = Arc::new(JpegReceiver::new(saver.clone(), bus.clone()));
+        let rawr = Arc::new(RawReceiver::new(saver.clone()));
         let stackw = StackWorker::spawn(bus.clone(), saver.clone());
+        let sinks = Sinks { jpeg: jpeg.clone(), yuv: stackw.sink.clone(), raw: rawr.clone() };
         let shared = Shared::new(app.create_waker());
         let egui = egui::Context::default();
         crate::ui::setup_style(&egui);
@@ -233,6 +380,8 @@ impl App {
             sensors: Sensors::new(),
             _saver: saver,
             jpeg,
+            rawr,
+            sinks,
             stackw,
             yuv: None,
             updater,
@@ -249,8 +398,23 @@ impl App {
             selected_cam: None,
             zoom: 1.0,
             focus: None,
+            mf: None,
+            mf_at: None,
             ev: 0,
-            pro: Pro { manual: None, focus: None, awb: val::AWB_MODE_AUTO, param: ProParam::Iso },
+            pro: Pro { iso: None, shutter: None, wb: Wb::Auto, param: ProParam::Iso, product: 0.0 },
+            interval: None,
+            hold: None,
+            hold_ended: None,
+            shutter_down: None,
+            hold_requested: false,
+            legend_at: Some(Instant::now()),
+            scene_scrolled: None,
+            af_scan: false,
+            mf_panel: false,
+            uw_gains: None,
+            test_media: Vec::new(),
+            selftest: None,
+            last_test: Vec::new(),
             moon_exp: 1_000_000,
             shot: Shot::Idle,
             preview: None,
@@ -462,14 +626,32 @@ impl App {
             .unwrap_or(false)
     }
 
+    /// ¿Esta foto se procesa juntando tomas YUV? (escenas de apilado o Auto con HDR)
+    pub fn stack_photo(&self) -> bool {
+        self.settings.capture == Capture::Photo
+            && (self.settings.scene.uses_stacking()
+                || (self.settings.scene == Scene::Auto && self.settings.hdr_auto))
+    }
+
+    /// ¿Se guardará RAW con esta escena y cámara?
+    pub fn raw_active(&self, info: &CamInfo) -> bool {
+        self.settings.raw && !self.stack_photo() && info.raw_size().is_some()
+    }
+
+    pub fn photo_aspect(&self) -> f32 {
+        self.settings.photo_aspect.ratio()
+    }
+
     fn desired_pipe(&self, info: &CamInfo, cam: usize) -> PipeKey {
         match self.settings.capture {
             Capture::Photo => {
+                let a = self.photo_aspect();
+                let (pw, ph) = if a > 1.5 { (1920, 1080) } else { (1440, 1080) };
                 let preview = info
-                    .pick_size(camera::FMT_PRIVATE, 4.0 / 3.0, 1440, 1080, 1440 * 1080)
+                    .pick_size(camera::FMT_PRIVATE, a, pw, ph, pw as i64 * ph as i64)
                     .unwrap_or((1280, 960));
-                let still = if self.settings.scene.uses_stacking() {
-                    info.pick_size(camera::FMT_YUV, 4.0 / 3.0, 8192, 8192, 12_600_000)
+                let still = if self.stack_photo() {
+                    info.pick_size(camera::FMT_YUV, a, 8192, 8192, 12_600_000)
                         .map(|(w, h)| Still::Yuv(w, h))
                         .unwrap_or(Still::None)
                 } else {
@@ -477,17 +659,18 @@ impl App {
                         PhotoRes::Standard => 12_600_000,
                         PhotoRes::Max => 50_400_000,
                     };
-                    info.pick_size(camera::FMT_JPEG, 4.0 / 3.0, 16384, 16384, area)
+                    info.pick_size(camera::FMT_JPEG, a, 16384, 16384, area)
                         .map(|(w, h)| Still::Jpeg(w, h))
                         .unwrap_or(Still::None)
                 };
-                PipeKey { cam, preview, still, encoder: false }
+                let raw = if self.raw_active(info) { info.raw_size() } else { None };
+                PipeKey { cam, preview, still, encoder: false, raw }
             }
             Capture::Video => {
                 let preview = info
                     .pick_size(camera::FMT_PRIVATE, 16.0 / 9.0, 1920, 1080, 1920 * 1080)
                     .unwrap_or((1280, 720));
-                PipeKey { cam, preview, still: Still::None, encoder: self.rec.is_some() }
+                PipeKey { cam, preview, still: Still::None, encoder: self.rec.is_some(), raw: None }
             }
         }
     }
@@ -523,7 +706,19 @@ impl App {
         {
             let cam = self.cam.as_mut().expect("cámara");
             if cam.current() != Some(idx) || !cam.is_open() {
+                let hidden = cam.cams.get(idx).map(|c| c.hidden).unwrap_or(false);
                 if let Err(e) = cam.open(idx) {
+                    log::error!("Abrir cámara {idx}: {e}");
+                    if self.selected_cam.is_some() {
+                        // Lente extra que el sistema no deja usar: volver a la principal.
+                        self.selected_cam = None;
+                        self.toast(if hidden {
+                            "Tu celular no deja que otras apps usen esa lente; se usa la principal."
+                        } else {
+                            "No se pudo abrir esa lente; se usa la principal."
+                        });
+                        return;
+                    }
                     self.cam_status = Some(e);
                     self.retry_at = Some(Instant::now() + Duration::from_secs(2));
                     return;
@@ -540,11 +735,10 @@ impl App {
         let key = self.desired_pipe(&info, idx);
         if self.configured != Some(key) {
             let encoder = if key.encoder { self.rec.as_ref().map(|r| r.window()) } else { None };
-            let cfg = PipelineCfg { preview: key.preview, still: key.still, encoder };
-            let jpeg: Arc<dyn JpegSink> = self.jpeg.clone();
-            let yuv: Arc<dyn YuvSink> = self.stackw.sink.clone();
+            let cfg = PipelineCfg { preview: key.preview, still: key.still, encoder, raw: key.raw };
+            let sinks = self.sinks.clone();
             let cam = self.cam.as_mut().expect("cámara");
-            match cam.configure(&cfg, Some(jpeg), Some(yuv)) {
+            match cam.configure(&cfg, &sinks) {
                 Ok(y) => {
                     self.yuv = y;
                     self.configured = Some(key);
@@ -555,6 +749,11 @@ impl App {
                 }
                 Err(e) => {
                     log::error!("Configurar {key:?}: {e}");
+                    if key.raw.is_some() {
+                        self.settings.raw = false;
+                        self.toast("Tu cámara no acepta RAW junto con JPEG; se apagó RAW.");
+                        return;
+                    }
                     if self.settings.photo_res == PhotoRes::Max && matches!(key.still, Still::Jpeg(..)) {
                         self.settings.photo_res = PhotoRes::Standard;
                         self.toast("La resolución máxima no está disponible; se usará la normal.");
@@ -615,16 +814,68 @@ impl App {
         (ev / step).round() as i32
     }
 
+    /// Balance de blancos de una temperatura (o el modo de cámara más parecido si no se puede).
+    fn kelvin_wb(info: &CamInfo, k: u32) -> Result<([f32; 4], camera::RatMat), u8> {
+        if info.manual_color()
+            && let Some((g, t)) = info.sensor_color().white_balance(k as f32)
+        {
+            return Ok((g, camera::f32_ratmat(&t)));
+        }
+        Err(match k {
+            0..=3500 => val::AWB_MODE_INCANDESCENT,
+            3501..=4600 => val::AWB_MODE_FLUORESCENT,
+            4601..=6000 => val::AWB_MODE_DAYLIGHT,
+            6001..=7000 => val::AWB_MODE_CLOUDY_DAYLIGHT,
+            _ => val::AWB_MODE_SHADE,
+        })
+    }
+
+    /// Tiempo más largo que la app elige sola en Pro (con ISO fijo): más lento congela la vista.
+    fn pro_max_auto_t(&self, info: &CamInfo) -> i64 {
+        let cap = if self.settings.capture == Capture::Video {
+            1_000_000_000 / self.record_fps(info).max(1) as i64
+        } else {
+            250_000_000
+        };
+        cap.min(info.exposure.1).max(info.exposure.0)
+    }
+
+    /// Exposición del modo Pro: (tiempo, ISO) o None si todo es automático.
+    pub fn pro_exposure(&self, info: &CamInfo) -> Option<(i64, i32)> {
+        let video = self.settings.capture == Capture::Video;
+        let max_t = if video {
+            1_000_000_000 / self.record_fps(info).max(1) as i64
+        } else {
+            info.exposure.1.min(4_000_000_000)
+        };
+        let p = if self.pro.product > 0.0 { self.pro.product } else { 16_666_666.0 * 400.0 };
+        match (self.pro.iso, self.pro.shutter) {
+            (None, None) => None,
+            (Some(i), Some(t)) => Some((t.clamp(info.exposure.0, max_t), i)),
+            (Some(i), None) => {
+                let t = ((p / i.max(1) as f64) as i64).clamp(info.exposure.0, self.pro_max_auto_t(info));
+                Some((t, i))
+            }
+            (None, Some(t)) => {
+                let t = t.clamp(info.exposure.0, max_t);
+                Some((t, ((p / t as f64).round() as i32).clamp(info.iso.0, info.iso.1)))
+            }
+        }
+    }
+
     /// Ajustes de la cámara según escena, toques y ajustes del usuario.
     pub fn controls(&self, info: &CamInfo, purpose: Purpose) -> Controls {
         let s = &self.settings;
         let video = s.capture == Capture::Video;
         let mut c = Controls {
-            preview_aspect: if video { 16.0 / 9.0 } else { 4.0 / 3.0 },
+            preview_aspect: if video { 16.0 / 9.0 } else { self.photo_aspect() },
             zoom: self.zoom,
             ev: self.ev,
             video_stab: video && s.stabilization,
             jpeg_quality: s.jpeg_quality,
+            video,
+            profile: s.profile,
+            af_macro: matches!(s.scene, Scene::Insects | Scene::Macro),
             ..Controls::default()
         };
         c.flash =
@@ -639,7 +890,26 @@ impl App {
             c.fps = info.fps_range(fps, s.scene == Scene::Night);
         }
         match s.scene {
-            Scene::Auto | Scene::Insects => {}
+            Scene::Auto | Scene::Insects | Scene::Macro => {}
+            Scene::Plants => {
+                // En video no hay revelado propio: perfil vivo para que los verdes resalten.
+                if video && s.profile == Profile::Normal {
+                    c.profile = Profile::Vivid;
+                }
+            }
+            Scene::Underwater => {
+                // Balance propio (gris promedio, ver `analyze`); sin control de color, el modo más cálido.
+                match (info.manual_color(), self.uw_gains, self.live().cc_transform) {
+                    (true, Some(g), Some(t)) => c.wb_manual = Some((g, t)),
+                    _ => {
+                        c.awb = if info.awb_modes.contains(&val::AWB_MODE_SHADE) {
+                            val::AWB_MODE_SHADE
+                        } else {
+                            val::AWB_MODE_CLOUDY_DAYLIGHT
+                        }
+                    }
+                }
+            }
             Scene::Moon => {
                 c.flash = Flash::Off;
                 c.awb = val::AWB_MODE_DAYLIGHT;
@@ -674,17 +944,29 @@ impl App {
                 }
             }
             Scene::Pro => {
-                if let Some(m) = self.pro.manual {
-                    c.manual = Some(m);
+                c.manual = self.pro_exposure(info);
+                match self.pro.wb {
+                    Wb::Auto => {}
+                    Wb::Preset(m) => c.awb = m,
+                    Wb::Kelvin(k) => match Self::kelvin_wb(info, k) {
+                        Ok(m) => c.wb_manual = Some(m),
+                        Err(mode) => c.awb = mode,
+                    },
                 }
-                if let Some(d) = self.pro.focus {
-                    c.af = Af::Manual(d);
-                }
-                c.awb = self.pro.awb;
             }
+        }
+        if self.af_scan && !matches!(c.af, Af::Manual(_)) {
+            c.af = Af::Single;
+        }
+        // El enfoque manual manda sobre el automático en cualquier escena.
+        if let Some(d) = self.mf
+            && info.can_manual_focus()
+        {
+            c.af = Af::Manual(d);
         }
         if purpose == Purpose::Still {
             c.high_quality = true;
+            c.raw = self.raw_active(info);
         }
         c
     }
@@ -736,6 +1018,11 @@ impl App {
             }
             return;
         }
+        if self.interval.is_some() {
+            self.interval = None;
+            self.toast("Intervalómetro detenido");
+            return;
+        }
         match self.shot {
             Shot::Countdown { .. } => {
                 self.shot = Shot::Idle; // tocar otra vez cancela
@@ -758,44 +1045,141 @@ impl App {
         self.take_photo();
     }
 
+    /// Qué tipo de foto toca con la escena y los ajustes actuales.
+    fn plan(&self, info: &CamInfo) -> Plan {
+        let s = &self.settings;
+        if s.scene.can_focus_stack() && s.focus_stack && info.can_manual_focus() && self.yuv_ok(info) {
+            return Plan::FocusStack;
+        }
+        if self.stack_photo() {
+            return Plan::Stack;
+        }
+        if s.scene == Scene::Pro && s.bracket >= 3 {
+            return Plan::Bracket(s.bracket);
+        }
+        if s.scene == Scene::Insects && s.burst_count > 1 {
+            return Plan::Burst(s.burst_count as usize);
+        }
+        Plan::Single
+    }
+
+    fn yuv_ok(&self, info: &CamInfo) -> bool {
+        !info.sizes(camera::FMT_YUV).is_empty()
+    }
+
     fn take_photo(&mut self) {
-        let Some(info) = self.info().cloned() else { return };
-        if self.settings.scene.uses_stacking() {
-            self.start_stack(&info);
+        if self.settings.capture != Capture::Photo {
             return;
         }
-        let count =
-            if self.settings.scene == Scene::Insects { self.settings.burst_count.max(1) as usize } else { 1 };
-        let ctl = self.controls(&info, Purpose::Preview);
-        let flash_needed =
-            matches!(self.settings.flash, Flash::Auto | Flash::On) && info.flash && ctl.manual.is_none();
-        if flash_needed {
-            let mut c = ctl;
+        let Some(info) = self.info().cloned() else { return };
+        let plan = self.plan(&info);
+        self.begin_shot(&info, plan);
+    }
+
+    /// Antes de disparar: enfocar (y medir el flash) y esperar a que la cámara confirme.
+    fn begin_shot(&mut self, info: &CamInfo, plan: Plan) {
+        if matches!(plan, Plan::Stack | Plan::FocusStack) && self.yuv.is_none() {
+            self.toast("La cámara aún se está preparando.");
+            return;
+        }
+        let live = self.live();
+        let ctl = self.controls(info, Purpose::Preview);
+        let flash = matches!(plan, Plan::Single | Plan::Burst(_))
+            && matches!(self.settings.flash, Flash::Auto | Flash::On)
+            && info.flash
+            && ctl.manual.is_none();
+        // Enfoque: si ya está enfocado, solo se bloquea; si no, se hace un barrido completo.
+        let mut af = AfPrep::None;
+        if info.has_autofocus() {
+            match ctl.af {
+                Af::Continuous => {
+                    af =
+                        if matches!(live.af_state, val::AF_STATE_PASSIVE_FOCUSED | val::AF_STATE_PASSIVE_SCAN)
+                        {
+                            AfPrep::Lock
+                        } else {
+                            AfPrep::Scan
+                        }
+                }
+                Af::Single => {
+                    if live.af_state != val::AF_STATE_FOCUSED_LOCKED {
+                        af = AfPrep::Scan;
+                    }
+                }
+                Af::Manual(_) => {}
+            }
+        }
+        if af == AfPrep::None && !flash {
+            self.fire(info, plan, false);
+            return;
+        }
+        if af == AfPrep::Scan {
+            // El pedido continuo pasa a enfoque normal (si siguiera en continuo, cancelaría el barrido).
+            self.af_scan = true;
+            self.update_repeating(true);
+        }
+        let mut cancel = self.controls(info, Purpose::Preview);
+        cancel.af_trigger = val::AF_TRIGGER_CANCEL;
+        let mut c = cancel.clone();
+        c.af_trigger = if af != AfPrep::None { val::AF_TRIGGER_START } else { val::AF_TRIGGER_IDLE };
+        if flash {
             c.ae_trigger = val::AE_PRECAPTURE_START;
-            let af_locked = matches!(c.af, Af::Continuous) && info.has_autofocus();
-            if af_locked {
-                c.af_trigger = val::AF_TRIGGER_START;
+        }
+        let mut reqs = Vec::new();
+        if af == AfPrep::Scan {
+            reqs.push((cancel, Purpose::Preview));
+        }
+        reqs.push((c, Purpose::Preview));
+        if let Some(cam) = self.cam.as_mut()
+            && let Err(e) = cam.capture(&reqs)
+        {
+            self.af_scan = false;
+            self.toast(e);
+            return;
+        }
+        self.shot = Shot::Prepare {
+            since: Instant::now(),
+            seq0: live.seq,
+            trig0: (live.af_triggers, live.ae_triggers),
+            af: af != AfPrep::None,
+            ae: flash,
+            plan,
+            unlock: af == AfPrep::Lock,
+        };
+    }
+
+    /// Dispara de verdad (ya enfocado).
+    fn fire(&mut self, info: &CamInfo, plan: Plan, unlock: bool) {
+        match plan {
+            Plan::Single => self.fire_jpeg(info, 1),
+            Plan::Burst(n) => self.fire_jpeg(info, n),
+            Plan::Bracket(n) => self.fire_bracket(info, n),
+            Plan::Stack => self.start_stack(info),
+            Plan::FocusStack => self.start_focus_stack(info),
+            Plan::Hold => {
+                self.hold = Some(HoldState { taken: 0, inflight: 0, unlock });
+                self.shot = Shot::Capturing { since: Instant::now(), remaining: 0 };
+                self.hold_step(info);
+                return; // el enfoque queda fijo mientras dure la ráfaga
             }
-            if let Some(cam) = self.cam.as_mut()
-                && let Err(e) = cam.capture(&[(c, Purpose::Preview)])
-            {
-                self.toast(e);
-                return;
+        }
+        self.release_af(info, unlock);
+    }
+
+    /// Después del disparo: el enfoque vuelve a ser continuo.
+    fn release_af(&mut self, info: &CamInfo, unlock: bool) {
+        self.af_scan = false;
+        if unlock {
+            let mut cancel = self.controls(info, Purpose::Preview);
+            cancel.af_trigger = val::AF_TRIGGER_CANCEL;
+            if let Some(cam) = self.cam.as_mut() {
+                let _ = cam.capture(&[(cancel, Purpose::Preview)]);
             }
-            self.shot = Shot::Precapture { since: Instant::now(), count, af_locked };
-        } else {
-            self.fire_jpeg(count, false);
         }
     }
 
-    fn fire_jpeg(&mut self, count: usize, unlock_af: bool) {
-        let Some(info) = self.info().cloned() else { return };
-        if !self.cam.as_ref().map(|c| c.has_still_output()).unwrap_or(false) {
-            self.toast("Esta cámara no permite fotos en este modo.");
-            self.shot = Shot::Idle;
-            return;
-        }
-        let mut c = self.controls(&info, Purpose::Still);
+    fn still_controls(&self, info: &CamInfo) -> Controls {
+        let mut c = self.controls(info, Purpose::Still);
         c.jpeg_orientation =
             camera::jpeg_orientation(info.orientation, self.device_orientation(), info.is_front());
         // Insectos: velocidad rápida para congelar el movimiento (si el sensor lo permite).
@@ -807,8 +1191,85 @@ impl App {
                 c.manual = Some((fast, iso));
             }
         }
+        c
+    }
+
+    fn exif_for(&self, info: &CamInfo, st: &Stamp, exposure: Option<i64>, iso: Option<i32>) -> ExifInfo {
+        let (make, model) = self.device_names.clone();
+        ExifInfo {
+            make,
+            model,
+            software: format!("Lente {}", crate::version::CURRENT),
+            datetime: st.exif(),
+            orientation_deg: camera::jpeg_orientation(
+                info.orientation,
+                self.device_orientation(),
+                info.is_front(),
+            ),
+            exposure_ns: exposure,
+            iso,
+            f_number: Some(info.aperture),
+            focal_mm: Some(info.focal),
+        }
+    }
+
+    /// Datos de color y del sensor para el DNG.
+    fn dng_info(&self, info: &CamInfo, st: &Stamp, c: &Controls) -> DngInfo {
+        let live = self.live();
+        let (make, model) = self.device_names.clone();
+        let black = live.dyn_black.unwrap_or(info.black_pattern.map(|v| v as f32));
+        let white = if live.dyn_white > 0 { live.dyn_white } else { info.white_level.max(1023) } as u32;
+        let raw = info.raw_size().unwrap_or((0, 0));
+        let (px, py, pw, ph) = info.precorr;
+        let active_area = (raw == info.pixel_array && (pw, ph) != raw && pw > 0 && ph > 0)
+            .then(|| [py as u32, px as u32, (py + ph) as u32, (px + pw) as u32]);
+        DngInfo {
+            make,
+            model,
+            software: format!("Lente {}", crate::version::CURRENT),
+            datetime: st.exif(),
+            orientation_deg: c.jpeg_orientation,
+            cfa: info.cfa,
+            black,
+            white,
+            color1: info.color1,
+            color2: info.color2,
+            forward1: info.forward1,
+            forward2: info.forward2,
+            calib1: info.calib1,
+            calib2: info.calib2,
+            illum1: info.illum1,
+            illum2: info.illum2,
+            neutral: live.neutral,
+            noise_profile: live.noise[..live.noise_len as usize].to_vec(),
+            exposure_ns: c.manual.map(|m| m.0).unwrap_or(live.exposure_ns),
+            iso: c.manual.map(|m| m.1).unwrap_or(live.iso),
+            f_number: if live.aperture > 0.0 { live.aperture } else { info.aperture },
+            focal_mm: if live.focal > 0.0 { live.focal } else { info.focal },
+            active_area,
+        }
+    }
+
+    fn fire_jpeg(&mut self, info: &CamInfo, count: usize) {
+        if !self.cam.as_ref().map(|c| c.has_still_output()).unwrap_or(false) {
+            self.toast("Esta cámara no permite fotos en este modo.");
+            self.shot = Shot::Idle;
+            return;
+        }
+        let mut c = self.still_controls(info);
+        let st = Stamp::now();
+        if count == 1 {
+            let stem = format!("IMG_{}_{:03}", st.file_part(), st.millis);
+            self.jpeg.expect_named(vec![format!("{stem}.jpg")]);
+            if c.raw {
+                let d = self.dng_info(info, &st, &c);
+                self.rawr.expect(vec![(format!("{stem}.dng"), st.epoch_ms, d)]);
+            }
+        } else {
+            c.raw = false; // RAW solo en fotos sueltas (cada uno pesa decenas de MB)
+            self.jpeg.expect(count);
+        }
         let reqs: Vec<(Controls, Purpose)> = (0..count).map(|_| (c.clone(), Purpose::Still)).collect();
-        self.jpeg.expect(count);
         let res = self.cam.as_mut().map(|cam| cam.capture(&reqs));
         match res {
             Some(Ok(())) => {
@@ -821,19 +1282,164 @@ impl App {
             }
             None => self.shot = Shot::Idle,
         }
-        // Soltar el enfoque que se bloqueó para el disparo con flash.
-        if unlock_af {
-            let mut cancel = self.controls(&info, Purpose::Preview);
-            cancel.af_trigger = val::AF_TRIGGER_CANCEL;
-            if let Some(cam) = self.cam.as_mut() {
-                let _ = cam.capture(&[(cancel, Purpose::Preview)]);
+    }
+
+    /// Horquillado de exposición (AEB): varias fotos de -2 a +2 EV.
+    fn fire_bracket(&mut self, info: &CamInfo, n: u8) {
+        if !self.cam.as_ref().map(|c| c.has_still_output()).unwrap_or(false) {
+            self.shot = Shot::Idle;
+            return;
+        }
+        let evs: &[i32] = if n >= 5 { &[-2, -1, 0, 1, 2] } else { &[-1, 0, 1] };
+        let mut base = self.still_controls(info);
+        base.raw = false;
+        let live = self.live();
+        let st = Stamp::now();
+        let stem = format!("IMG_{}", st.file_part());
+        let mut reqs = Vec::new();
+        let mut names = Vec::new();
+        for ev in evs {
+            let mut c = base.clone();
+            if info.manual_sensor() {
+                let (t0, iso0) =
+                    base.manual.unwrap_or((live.exposure_ns.max(info.exposure.0), live.iso.max(info.iso.0)));
+                let mut t = t0 as f64 * 2f64.powi(*ev);
+                let mut iso = iso0 as f64;
+                let tmax = (info.exposure.1 as f64).min(250_000_000.0);
+                if t > tmax {
+                    iso *= t / tmax;
+                    t = tmax;
+                }
+                if t < info.exposure.0 as f64 {
+                    iso *= t / info.exposure.0 as f64;
+                    t = info.exposure.0 as f64;
+                }
+                c.manual = Some((t as i64, (iso.round() as i32).clamp(info.iso.0, info.iso.1)));
+                reqs.push((c.clone(), Purpose::Preview));
+            } else {
+                c.ev = (base.ev + Self::ev_steps(info, *ev as f32)).clamp(info.ae_comp.0, info.ae_comp.1);
+                c.ae_lock = false;
+                for _ in 0..8 {
+                    reqs.push((c.clone(), Purpose::Preview));
+                }
+            }
+            reqs.push((c, Purpose::Still));
+            names.push(format!("{stem}_EV{}{}.jpg", if *ev > 0 { "+" } else { "" }, ev));
+        }
+        self.jpeg.expect_named(names);
+        match self.cam.as_mut().map(|cam| cam.capture(&reqs)) {
+            Some(Ok(())) => {
+                self.feedback();
+                self.shot = Shot::Capturing { since: Instant::now(), remaining: evs.len() };
+            }
+            Some(Err(e)) => {
+                self.toast(e);
+                self.shot = Shot::Idle;
+            }
+            None => self.shot = Shot::Idle,
+        }
+    }
+
+    /// Ráfaga mientras se mantiene el obturador: siempre 2 fotos en camino.
+    fn hold_step(&mut self, info: &CamInfo) {
+        let Some(mut h) = self.hold else { return };
+        let mut shot_now = false;
+        let mut failed = false;
+        while h.inflight < 2 && h.taken < HOLD_MAX {
+            let mut c = self.still_controls(info);
+            c.raw = false;
+            let st = Stamp::now();
+            self.jpeg.push_named(format!("IMG_{}_RAFAGA{:03}.jpg", st.file_part(), h.taken + 1));
+            if let Some(Err(e)) = self.cam.as_mut().map(|cam| cam.capture(&[(c, Purpose::Still)])) {
+                self.toast(e);
+                failed = true;
+                break;
+            }
+            h.taken += 1;
+            h.inflight += 1;
+            shot_now = true;
+            if self.settings.haptics {
+                android::vibrate_click();
+            }
+            if self.settings.shutter_sound && h.taken.is_multiple_of(3) {
+                android::sound_play(android::Sound::Shutter);
             }
         }
+        if shot_now {
+            // Sin destello blanco en cada foto (sería un parpadeo): el contador lo muestra.
+            self.want_thumb = true;
+        }
+        self.shot = Shot::Capturing { since: Instant::now(), remaining: h.inflight as usize };
+        self.hold = Some(h);
+        if failed || h.taken >= HOLD_MAX {
+            self.end_hold();
+        }
+    }
+
+    fn end_hold(&mut self) {
+        let Some(h) = self.hold.take() else { return };
+        self.hold_ended = Some(Instant::now());
+        if let Some(info) = self.info().cloned() {
+            self.release_af(&info, h.unlock);
+        }
+        self.shot = if h.inflight == 0 {
+            Shot::Idle
+        } else {
+            Shot::Capturing { since: Instant::now(), remaining: h.inflight as usize }
+        };
+        if h.taken > 1 {
+            self.toast(format!("Ráfaga: {} fotos", h.taken));
+        }
+    }
+
+    /// Exposición fija para juntar tomas: misma luz total, tiempo limitado por la escena.
+    fn stack_exposure(&self, info: &CamInfo, scene: Scene, steady: bool) -> (Option<(i64, i32)>, i32) {
+        let live = self.live();
+        let t_ae = live.exposure_ns.max(1_000_000);
+        let iso_ae = live.iso.max(info.iso.0);
+        if !info.manual_sensor() {
+            let ev = match scene {
+                Scene::Sunset | Scene::Auto => -1.0,
+                Scene::Plants => -0.3,
+                _ => 0.0,
+            };
+            return (None, self.ev + Self::ev_steps(info, ev));
+        }
+        let product = (t_ae as f64) * (iso_ae as f64);
+        let (product, t_max) = match scene {
+            Scene::Night => (product * 1.4, if steady { 500_000_000 } else { 125_000_000 }),
+            Scene::Sunset | Scene::Auto => (product * 0.5, 33_000_000),
+            Scene::Macro | Scene::Underwater => (product, 8_000_000),
+            Scene::Plants => (product * 0.8, 10_000_000),
+            _ => (product, 33_000_000),
+        };
+        let t_max = t_max.min(info.exposure.1);
+        let mut t = (t_ae as f64).min(t_max as f64);
+        if scene == Scene::Night {
+            // De noche: más tiempo y menos ISO (el apilado ya quita el ruido).
+            t = t_max as f64;
+            let min_iso_t = product / info.iso.1 as f64;
+            t = t.max(min_iso_t.min(t_max as f64));
+            let need = product / info.iso.0 as f64;
+            t = t.min(need.max(t_ae as f64 * 0.5));
+        }
+        let mut iso = product / t;
+        if iso > info.iso.1 as f64 {
+            // Sin más ISO: alargar el tiempo (hasta lo que pedía la cámara).
+            iso = info.iso.1 as f64;
+            t = (product / iso).min(t_ae as f64 * 1.4).max(t);
+        }
+        if iso < info.iso.0 as f64 {
+            iso = info.iso.0 as f64;
+            t = (product / iso).max(info.exposure.0 as f64);
+        }
+        (Some((t as i64, (iso.round() as i32).clamp(info.iso.0, info.iso.1))), self.ev)
     }
 
     fn start_stack(&mut self, info: &CamInfo) {
         let Some(reader) = self.yuv.clone() else {
             self.toast("La cámara aún se está preparando.");
+            self.shot = Shot::Idle;
             return;
         };
         let live = self.live();
@@ -842,65 +1448,36 @@ impl App {
         let (frames, recipe, suffix) = match scene {
             Scene::Night => (if steady { 12 } else { 8 }, Recipe::Night, "NOCHE"),
             Scene::Sunset => (6, Recipe::Sunset, "ATARDECER"),
-            _ => (10, Recipe::Moon, "LUNA"),
+            Scene::Moon => (10, Recipe::Moon, "LUNA"),
+            Scene::Macro => (4, Recipe::Macro, "MACRO"),
+            Scene::Plants => (5, Recipe::Plants, "PLANTAS"),
+            Scene::Underwater => (4, Recipe::Underwater, "ACUATICO"),
+            _ => (5, Recipe::Hdr, "HDR"),
         };
         let mut c = self.controls(info, Purpose::Still);
+        c.raw = false;
         c.high_quality = false;
         c.minimal_nr = scene == Scene::Moon;
-        let t_ae = live.exposure_ns.max(1_000_000);
-        let iso_ae = live.iso.max(info.iso.0);
-        if info.manual_sensor() && scene != Scene::Moon && c.manual.is_none() {
-            let product = (t_ae as f64) * (iso_ae as f64);
-            let (product, t_max) = match scene {
-                Scene::Night => (product * 1.4, if steady { 500_000_000 } else { 125_000_000 }),
-                _ => (product * 0.5, 33_000_000),
-            };
-            let t_max = t_max.min(info.exposure.1);
-            let mut t = (t_ae as f64).min(t_max as f64);
-            if scene == Scene::Night {
-                // De noche: más tiempo y menos ISO (el apilado ya quita el ruido).
-                t = t_max as f64;
-                let min_iso_t = product / info.iso.1 as f64;
-                t = t.max(min_iso_t.min(t_max as f64));
-                let need = product / info.iso.0 as f64;
-                t = t.min(need.max(t_ae as f64 * 0.5));
-            }
-            let mut iso = product / t;
-            if iso < info.iso.0 as f64 {
-                iso = info.iso.0 as f64;
-                t = (product / iso).max(info.exposure.0 as f64);
-            }
-            c.manual = Some((t as i64, (iso.round() as i32).clamp(info.iso.0, info.iso.1)));
-        } else if !info.manual_sensor() {
-            c.ae_lock = true;
-            if scene == Scene::Sunset {
-                c.ev = self.ev + Self::ev_steps(info, -1.0);
+        if scene != Scene::Moon && c.manual.is_none() {
+            let (manual, ev) = self.stack_exposure(info, scene, steady);
+            match manual {
+                Some(m) => c.manual = Some(m),
+                None => {
+                    c.ae_lock = true;
+                    c.ev = ev.clamp(info.ae_comp.0, info.ae_comp.1);
+                }
             }
         }
         // Enfoque fijo durante la ráfaga para que todas las tomas coincidan.
         if info.can_manual_focus() && matches!(c.af, Af::Continuous | Af::Single) && live.focus_dist > 0.0 {
             c.af = Af::Manual(live.focus_dist);
         }
-        let exposure = c.manual.map(|m| m.0).unwrap_or(t_ae);
+        let exposure = c.manual.map(|m| m.0).unwrap_or(live.exposure_ns.max(1_000_000));
         let st = Stamp::now();
-        let (make, model) = self.device_names.clone();
-        let exif = ExifInfo {
-            make,
-            model,
-            software: format!("Lente {}", crate::version::CURRENT),
-            datetime: st.exif(),
-            orientation_deg: camera::jpeg_orientation(
-                info.orientation,
-                self.device_orientation(),
-                info.is_front(),
-            ),
-            exposure_ns: Some(exposure),
-            iso: c.manual.map(|m| m.1).or(Some(iso_ae)),
-            f_number: Some(info.aperture),
-            focal_mm: Some(info.focal),
-        };
+        let exif = self.exif_for(info, &st, Some(exposure), c.manual.map(|m| m.1).or(Some(live.iso)));
         let per_frame = Duration::from_nanos(exposure.max(33_000_000) as u64) + Duration::from_millis(250);
         let job = StackJob {
+            mode: StackMode::Merge,
             frames,
             recipe,
             exif,
@@ -910,13 +1487,80 @@ impl App {
             reader,
             timeout: per_frame * frames as u32 + Duration::from_secs(4),
         };
+        let mut reqs: Vec<(Controls, Purpose)> = Vec::new();
+        if c.manual.is_some() || matches!(c.af, Af::Manual(_)) {
+            // Un cuadro de vista previa con los valores nuevos para que el sensor y la lente se acomoden.
+            reqs.push((c.clone(), Purpose::Preview));
+        }
+        reqs.extend((0..frames).map(|_| (c.clone(), Purpose::Still)));
         self.stackw.submit(job);
-        let reqs: Vec<(Controls, Purpose)> = (0..frames).map(|_| (c.clone(), Purpose::Still)).collect();
         if let Some(Err(e)) = self.cam.as_mut().map(|cam| cam.capture(&reqs)) {
             self.toast(e);
         }
         self.feedback();
         self.shot = Shot::Stacking { since: Instant::now(), done: 0, total: frames };
+    }
+
+    /// Apilado de enfoque: varias tomas de cerca a lejos y se queda con lo nítido de cada una.
+    fn start_focus_stack(&mut self, info: &CamInfo) {
+        let Some(reader) = self.yuv.clone() else {
+            self.toast("La cámara aún se está preparando.");
+            self.shot = Shot::Idle;
+            return;
+        };
+        let live = self.live();
+        let scene = self.settings.scene;
+        let d0 = self.mf.unwrap_or(live.focus_dist);
+        let d0 = if d0 > 0.05 { d0 } else { info.min_focus * 0.5 };
+        let near = (d0 * 1.45).min(info.min_focus);
+        let far = (d0 * 0.6).max(0.0);
+        let n = FOCUS_STACK_FRAMES;
+        let mut c = self.controls(info, Purpose::Still);
+        c.raw = false;
+        c.high_quality = false;
+        if c.manual.is_none() {
+            let (manual, ev) = self.stack_exposure(info, Scene::Macro, false);
+            match manual {
+                Some(m) => c.manual = Some(m),
+                None => {
+                    c.ae_lock = true;
+                    c.ev = ev;
+                }
+            }
+        }
+        let mut reqs = Vec::new();
+        for i in 0..n {
+            let d = near + (far - near) * i as f32 / (n - 1) as f32;
+            let mut ci = c.clone();
+            ci.af = Af::Manual(d);
+            // Dos cuadros de vista previa para que la lente llegue a la distancia antes de la toma.
+            reqs.push((ci.clone(), Purpose::Preview));
+            reqs.push((ci.clone(), Purpose::Preview));
+            reqs.push((ci, Purpose::Still));
+        }
+        let exposure = c.manual.map(|m| m.0).unwrap_or(live.exposure_ns.max(1_000_000));
+        let st = Stamp::now();
+        let exif = self.exif_for(info, &st, Some(exposure), c.manual.map(|m| m.1).or(Some(live.iso)));
+        let recipe = if scene == Scene::Plants { Recipe::Plants } else { Recipe::Macro };
+        let per_frame =
+            Duration::from_nanos(exposure.max(33_000_000) as u64 * 3) + Duration::from_millis(250);
+        let job = StackJob {
+            mode: StackMode::Focus,
+            frames: n,
+            recipe,
+            exif,
+            name: format!("IMG_{}_ENFOQUE.jpg", st.file_part()),
+            date_ms: st.epoch_ms,
+            quality: self.settings.jpeg_quality,
+            reader,
+            timeout: per_frame * n as u32 + Duration::from_secs(4),
+        };
+        self.stackw.submit(job);
+        if let Some(Err(e)) = self.cam.as_mut().map(|cam| cam.capture(&reqs)) {
+            self.toast(e);
+        }
+        self.feedback();
+        self.shot = Shot::Stacking { since: Instant::now(), done: 0, total: n };
     }
 
     fn update_shot(&mut self) {
@@ -926,27 +1570,50 @@ impl App {
                 self.shot = Shot::Idle;
                 self.take_photo();
             }
-            Shot::Precapture { since, count, af_locked } => {
+            Shot::Prepare { since, seq0, trig0, af, ae, plan, unlock } => {
                 let live = self.live();
-                let ae_ok = matches!(
-                    live.ae_state,
-                    val::AE_STATE_CONVERGED | val::AE_STATE_FLASH_REQUIRED | val::AE_STATE_LOCKED
-                );
-                let af_ok = matches!(
-                    live.af_state,
-                    val::AF_STATE_FOCUSED_LOCKED | val::AF_STATE_NOT_FOCUSED_LOCKED | val::AF_STATE_INACTIVE
-                );
+                // Los resultados que llegan justo después todavía son de pedidos anteriores: solo
+                // cuentan los que vienen después de que la cámara confirmó nuestro disparo (o, si el
+                // celular no lo informa, tras varios cuadros).
+                let late = live.seq >= seq0 + 8;
+                let af_done = !af
+                    || ((live.af_triggers != trig0.0 || late)
+                        && matches!(
+                            live.af_state,
+                            val::AF_STATE_FOCUSED_LOCKED | val::AF_STATE_NOT_FOCUSED_LOCKED
+                        ));
+                let ae_done = !ae
+                    || ((live.ae_triggers != trig0.1 || late)
+                        && matches!(
+                            live.ae_state,
+                            val::AE_STATE_CONVERGED | val::AE_STATE_FLASH_REQUIRED | val::AE_STATE_LOCKED
+                        ));
+                let fresh = live.seq >= seq0 + 2;
+                let limit = match self.settings.scene {
+                    Scene::Insects => Duration::from_millis(900),
+                    _ if ae => Duration::from_millis(1800),
+                    _ => Duration::from_millis(1500),
+                };
                 let waited = since.elapsed();
-                if (waited > Duration::from_millis(250)
-                    && ae_ok
-                    && af_ok
-                    && live.ae_state != val::AE_STATE_PRECAPTURE)
-                    || waited > Duration::from_millis(1600)
-                {
-                    self.fire_jpeg(count, af_locked);
+                if (fresh && af_done && ae_done && waited > Duration::from_millis(60)) || waited > limit {
+                    if af && live.af_state != val::AF_STATE_FOCUSED_LOCKED {
+                        if self.settings.scene.close_up() {
+                            self.toast("No se logró enfocar: aléjate un poco o usa la barra ⌖.");
+                        } else {
+                            log::info!("Disparo sin confirmar enfoque (estado {})", live.af_state);
+                        }
+                    }
+                    if let Some(info) = self.info().cloned() {
+                        self.fire(&info, plan, unlock);
+                    } else {
+                        self.shot = Shot::Idle;
+                        self.af_scan = false;
+                    }
                 }
             }
-            Shot::Capturing { since, .. } if since.elapsed() > Duration::from_secs(8) => {
+            Shot::Capturing { since, .. }
+                if since.elapsed() > Duration::from_secs(8) && self.hold.is_none() =>
+            {
                 self.shot = Shot::Idle
             }
             Shot::Stacking { since, .. }
@@ -956,14 +1623,62 @@ impl App {
             }
             _ => {}
         }
-        // El enfoque por toque vuelve a automático tras unos segundos (salvo si está bloqueado).
+        // El enfoque por toque vuelve a automático tras unos segundos (salvo si está bloqueado o
+        // si es una escena de cerca, donde moverlo solo estorba).
         if let Some(f) = self.focus
             && !f.locked
-            && f.at.elapsed() > Duration::from_secs(8)
+            && f.at.elapsed() > Duration::from_secs(if self.settings.scene.close_up() { 60 } else { 8 })
             && matches!(self.shot, Shot::Idle)
             && !self.is_recording()
         {
             self.focus = None;
+        }
+        // Intervalómetro.
+        if let Some((next, done)) = self.interval
+            && now >= next
+            && matches!(self.shot, Shot::Idle)
+            && !self.stackw.is_busy()
+        {
+            let total = self.settings.interval_count.max(1) as u32;
+            self.take_photo();
+            let done = done + 1;
+            self.interval = if done >= total {
+                self.toast(format!("Intervalómetro: {done} fotos listas"));
+                None
+            } else {
+                Some((now + Duration::from_secs(self.settings.interval_s.max(1) as u64), done))
+            };
+        }
+    }
+
+    /// Toque en la vista previa: enfocar (y medir) en ese punto.
+    fn focus_at(&mut self, u: f32, v: f32, locked: bool) {
+        let Some(info) = self.info().cloned() else { return };
+        if self.hold.is_some() || matches!(self.shot, Shot::Prepare { .. } | Shot::Stacking { .. }) {
+            return;
+        }
+        let stream = camera::screen_to_stream(u, v, info.orientation, info.is_front());
+        let trig0 = self.live().af_triggers;
+        self.focus = Some(Focus { uv: (u, v), stream, at: Instant::now(), locked, trig0 });
+        if self.mf.take().is_some() {
+            self.toast("Enfoque automático");
+        }
+        // Primero el pedido continuo en modo de enfoque por toque; luego cancelar el barrido
+        // anterior y empezar uno nuevo en este punto (si no, el modo continuo lo cancela).
+        self.update_repeating(true);
+        if info.has_autofocus() {
+            let mut cancel = self.controls(&info, Purpose::Preview);
+            cancel.af_trigger = val::AF_TRIGGER_CANCEL;
+            let mut start = cancel.clone();
+            start.af_trigger = val::AF_TRIGGER_START;
+            if let Some(cam) = self.cam.as_mut()
+                && let Err(e) = cam.capture(&[(cancel, Purpose::Preview), (start, Purpose::Preview)])
+            {
+                log::warn!("Enfoque por toque: {e}");
+            }
+        }
+        if locked {
+            self.toast("Enfoque y exposición bloqueados");
         }
     }
 
@@ -998,6 +1713,7 @@ impl App {
                 info.is_front(),
             ),
             clock_boottime: info.ts_realtime,
+            quality: self.settings.video_quality,
         };
         match Recorder::start(cfg, self.bus.clone()) {
             Ok(r) => {
@@ -1059,6 +1775,8 @@ impl App {
         let n = (w * h) as f32;
         let mut lumas = Vec::with_capacity(w * h);
         let (mut sr, mut sb) = (0.0f32, 0.0f32);
+        // Promedio de color de los tonos medios (para el balance bajo el agua).
+        let (mut mr, mut mg, mut mb, mut mn) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
         let (mut top, mut bottom) = (0.0f32, 0.0f32);
         for y in 0..h {
             for x in 0..w {
@@ -1066,6 +1784,12 @@ impl App {
                 let (r, g, b) = (px[o] as f32, px[o + 1] as f32, px[o + 2] as f32);
                 let l = 0.299 * r + 0.587 * g + 0.114 * b;
                 lumas.push(l);
+                if (20.0..235.0).contains(&l) {
+                    mr += r;
+                    mg += g;
+                    mb += b;
+                    mn += 1.0;
+                }
                 sr += r;
                 sb += b;
                 if y < h / 2 {
@@ -1107,9 +1831,82 @@ impl App {
         }
         self.analysis = a;
 
+        let info = self.info().cloned();
+        // Sin nada brillante a la vista (aún no apuntas a la luna): subir la exposición poco a poco
+        // para que la vista previa no se quede negra.
+        if self.settings.scene == Scene::Moon
+            && let Some(info) = info.as_ref()
+            && info.manual_sensor()
+            && a.max <= 30.0
+        {
+            self.moon_exp = ((self.moon_exp as f32 * 1.35) as i64)
+                .clamp(info.exposure.0, 33_000_000.min(info.exposure.1));
+        }
+        // Bajo el agua: balance de gris promedio propio, suave y con límites (con control de color).
+        if self.settings.scene == Scene::Underwater
+            && let Some(info) = info.as_ref()
+            && info.manual_color()
+            && mn > (w * h) as f32 * 0.2
+        {
+            let live = self.live();
+            if let Some(auto) = live.awb_gains {
+                let cur = self.uw_gains.unwrap_or(auto);
+                let (r, g, b) = (mr / mn, mg / mn, mb / mn);
+                // Meta un poco fría (rojo al 93 %, azul al 105 %): se deja algo del tono del agua
+                // para que se vea natural. El exponente suaviza cada paso.
+                let kr = (0.93 * g / r.max(1.0)).powf(0.85).clamp(0.8, 1.6);
+                let kb = (1.05 * g / b.max(1.0)).powf(0.85).clamp(0.7, 1.25);
+                let target = [
+                    (cur[0] * kr).clamp(auto[0] * 0.8, auto[0] * 4.0),
+                    cur[1],
+                    cur[2],
+                    (cur[3] * kb).clamp(auto[3] * 0.5, auto[3] * 2.0),
+                ];
+                let next = [
+                    cur[0] + (target[0] - cur[0]) * 0.35,
+                    cur[1],
+                    cur[2],
+                    cur[3] + (target[3] - cur[3]) * 0.35,
+                ];
+                let change = ((next[0] / cur[0]) - 1.0).abs().max(((next[3] / cur[3]) - 1.0).abs());
+                if self.uw_gains.is_none() || change > 0.015 {
+                    self.uw_gains = Some(next);
+                }
+            }
+        }
+        // Pro con solo ISO o solo velocidad fija: la app calcula el otro con su propio medidor.
+        // Solo se corrige cuando el cuadro analizado ya trae la exposición pedida (si no, se pasa).
+        if self.settings.scene == Scene::Pro
+            && self.pro.iso.is_some() != self.pro.shutter.is_some()
+            && let Some(info) = info.as_ref()
+            && let Some((t, iso)) = self.pro_exposure(info)
+        {
+            let live = self.live();
+            let req = t as f64 * iso as f64;
+            let got = live.exposure_ns as f64 * live.iso as f64;
+            if got > 0.0 && (got / req - 1.0).abs() < 0.12 {
+                let step = if info.ae_step > 0.0 { info.ae_step } else { 1.0 / 3.0 };
+                let target = (118.0 * 2f32.powf(self.ev as f32 * step)).clamp(30.0, 220.0);
+                let mut k = (target / a.mean.max(1.0)).powf(0.7).clamp(0.7, 1.4);
+                if a.mean > 235.0 {
+                    k = 0.6;
+                }
+                if (k - 1.0).abs() > 0.04 {
+                    let (lo, hi) = match (self.pro.iso, self.pro.shutter) {
+                        (Some(i), _) => {
+                            (i as f64 * info.exposure.0 as f64, i as f64 * self.pro_max_auto_t(info) as f64)
+                        }
+                        (_, Some(t)) => (t as f64 * info.iso.0 as f64, t as f64 * info.iso.1 as f64),
+                        _ => (req, req),
+                    };
+                    self.pro.product = (req * k as f64).clamp(lo, hi.max(lo));
+                }
+            }
+        }
+
         // Lazo de exposición de la luna (con control manual del sensor).
         if self.settings.scene == Scene::Moon
-            && let Some(info) = self.info().cloned()
+            && let Some(info) = info
             && info.manual_sensor()
             && a.max > 30.0
         {
@@ -1159,24 +1956,63 @@ impl App {
     // ------------------------------------------------------------------ Acciones de la interfaz
 
     pub fn set_scene(&mut self, scene: Scene) {
-        if self.is_recording() || self.stackw.is_busy() {
+        if self.is_recording() || self.stackw.is_busy() || self.hold.is_some() {
             return;
         }
+        let prev = self.settings.scene;
         self.settings.scene = scene;
         self.focus = None;
+        self.mf = None;
+        self.mf_at = None;
         self.ev = 0;
+        self.interval = None;
         self.hint_at = Some(Instant::now());
         self.suggestion = None;
-        let range = self.info().map(|i| i.zoom).unwrap_or((1.0, 1.0));
+        self.uw_gains = None;
+        self.mf_panel = false;
+        if scene.close_up() {
+            self.legend_at = Some(Instant::now());
+        }
+        // Lente macro dedicada (si el celular la deja usar).
+        let macro_lens = self.main_index().and_then(|m| {
+            self.cam
+                .as_ref()
+                .and_then(|c| c.lens_options(m).into_iter().find(|l| l.2 == "Macro").map(|l| l.0))
+        });
+        if prev == Scene::Macro && self.selected_cam.is_some() && self.selected_cam == macro_lens {
+            self.selected_cam = None;
+        }
+        let range = self
+            .main_index()
+            .and_then(|m| self.cam.as_ref().and_then(|c| c.cams.get(m)).map(|i| i.zoom))
+            .unwrap_or((1.0, 1.0));
         self.zoom = match scene {
             Scene::Insects => 2.0f32.clamp(range.0, range.1),
             Scene::Moon => 4.0f32.clamp(range.0, range.1),
+            // Sin lente macro: un poco de zoom deja estar más lejos (la lente principal no enfoca tan cerca).
+            Scene::Macro if macro_lens.is_none() => 2.0f32.clamp(range.0, range.1),
             _ => 1.0f32.clamp(range.0, range.1),
         };
+        if scene == Scene::Macro && macro_lens.is_some() && !self.settings.front {
+            self.selected_cam = macro_lens;
+            self.zoom = 1.0;
+        } else if self.selected_cam.is_some() && scene != prev {
+            self.selected_cam = None;
+        }
         if scene == Scene::Moon {
-            self.moon_exp = 1_000_000;
+            self.moon_exp = 8_000_000;
         }
         self.save_settings();
+    }
+
+    /// Al fijar ISO o velocidad por primera vez, partir de la exposición que tenía la cámara.
+    fn seed_pro_product(&mut self) {
+        if self.pro.iso.is_none() && self.pro.shutter.is_none() {
+            let live = self.live();
+            if live.exposure_ns > 0 && live.iso > 0 {
+                self.pro.product = live.exposure_ns as f64 * live.iso as f64;
+            }
+        }
     }
 
     fn handle_actions(&mut self) {
@@ -1189,6 +2025,8 @@ impl App {
                 Action::SetCapture(c) => {
                     if !self.is_recording() && !self.stackw.is_busy() && self.settings.capture != c {
                         self.settings.capture = c;
+                        self.interval = None;
+                        self.mf_panel = false;
                         self.focus = None;
                         if c == Capture::Video && self.settings.flash != Flash::Torch {
                             self.settings.flash = Flash::Off;
@@ -1200,6 +2038,9 @@ impl App {
                 Action::SwitchCamera => {
                     if !self.is_recording() && !self.stackw.is_busy() {
                         self.settings.front = !self.settings.front;
+                        self.interval = None;
+                        self.mf = None;
+                        self.uw_gains = None;
                         self.selected_cam = None;
                         self.zoom = 1.0;
                         self.focus = None;
@@ -1231,7 +2072,22 @@ impl App {
                     self.save_settings();
                 }
                 Action::ToggleGrid => {
-                    self.settings.grid = !self.settings.grid;
+                    // Apagada → tercios → 4×4 → proporción áurea → apagada.
+                    if !self.settings.grid {
+                        self.settings.grid = true;
+                        self.settings.grid_style = 1;
+                    } else if self.settings.grid_style >= 3 {
+                        self.settings.grid = false;
+                    } else {
+                        self.settings.grid_style += 1;
+                    }
+                    let msg = match (self.settings.grid, self.settings.grid_style) {
+                        (false, _) => "Cuadrícula apagada",
+                        (true, 1) => "Cuadrícula: tercios",
+                        (true, 2) => "Cuadrícula: 4×4",
+                        _ => "Cuadrícula: proporción áurea",
+                    };
+                    self.toast(msg);
                     self.save_settings();
                 }
                 Action::CycleVideoRes => {
@@ -1291,26 +2147,8 @@ impl App {
                     }
                 }
                 Action::TogglePause => self.toggle_pause(),
-                Action::FocusAt(u, v) | Action::LockAt(u, v) => {
-                    let locked = matches!(a, Action::LockAt(..));
-                    if let Some(info) = self.info().cloned() {
-                        let stream = camera::screen_to_stream(u, v, info.orientation, info.is_front());
-                        self.focus = Some(Focus { uv: (u, v), stream, at: Instant::now(), locked });
-                        // Primero el pedido continuo en modo de enfoque por toque; luego el disparo
-                        // del enfoque (si no, el modo continuo lo cancela).
-                        self.update_repeating(true);
-                        if info.has_autofocus() {
-                            let mut c = self.controls(&info, Purpose::Preview);
-                            c.af_trigger = val::AF_TRIGGER_START;
-                            if let Some(cam) = self.cam.as_mut() {
-                                let _ = cam.capture(&[(c, Purpose::Preview)]);
-                            }
-                        }
-                        if locked {
-                            self.toast("Enfoque y exposición bloqueados");
-                        }
-                    }
-                }
+                Action::FocusAt(u, v) => self.focus_at(u, v, false),
+                Action::LockAt(u, v) => self.focus_at(u, v, true),
                 Action::SetEv(e) => {
                     let r = self.info().map(|i| i.ae_comp).unwrap_or((0, 0));
                     self.ev = e.clamp(r.0, r.1);
@@ -1323,7 +2161,11 @@ impl App {
                     self.zoom = (self.zoom * k).clamp(r.0, r.1);
                 }
                 Action::Lens(idx, z) => {
-                    if !self.is_recording() {
+                    if !self.is_recording() && !self.busy_capturing() {
+                        if idx != self.selected_cam {
+                            self.mf = None;
+                            self.uw_gains = None;
+                        }
                         self.selected_cam = idx;
                         self.zoom = z;
                         self.focus = None;
@@ -1336,13 +2178,16 @@ impl App {
                     None => android::open_gallery(&self.app),
                 },
                 Action::OpenSettings => self.screen = Screen::Settings,
+                Action::OpenDiagnostics => self.screen = Screen::Diagnostics,
                 Action::CloseSettings => {
-                    self.screen = Screen::Camera;
+                    self.screen =
+                        if self.screen == Screen::Diagnostics { Screen::Settings } else { Screen::Camera };
                     self.save_settings();
                 }
                 Action::SettingsChanged => {
                     self.settings = self.settings.clone().sanitized();
                     self.save_settings();
+                    self.applied = None;
                 }
                 Action::CheckUpdate => {
                     self.settings.last_update_check = Stamp::now().epoch_ms as u64 / 1000;
@@ -1363,10 +2208,59 @@ impl App {
                     self.dismissed = Some((s, Instant::now()));
                     self.suggestion = None;
                 }
-                Action::ProManual(m) => self.pro.manual = m,
-                Action::ProFocus(f) => self.pro.focus = f,
-                Action::ProAwb(w) => self.pro.awb = w,
+                Action::ProIso(v) => {
+                    self.seed_pro_product();
+                    self.pro.iso = v;
+                }
+                Action::ProShutter(v) => {
+                    self.seed_pro_product();
+                    self.pro.shutter = v;
+                }
+                Action::ManualFocus(d) => {
+                    self.mf = d;
+                    self.mf_at = d.map(|_| Instant::now());
+                    if d.is_some() {
+                        self.focus = None;
+                    }
+                }
+                Action::ProWb(w) => self.pro.wb = w,
                 Action::ProParam(p) => self.pro.param = p,
+                Action::SetProfile(p) => {
+                    self.settings.profile = p;
+                    self.save_settings();
+                }
+                Action::HoldBurst(on) => {
+                    if on {
+                        if self.settings.capture == Capture::Photo
+                            && matches!(self.shot, Shot::Idle)
+                            && !self.stackw.is_busy()
+                            && self.interval.is_none()
+                            && !self.stack_photo()
+                            && let Some(info) = self.info().cloned()
+                        {
+                            self.begin_shot(&info, Plan::Hold);
+                        }
+                    } else if self.hold.is_some() {
+                        self.end_hold();
+                    } else if let Shot::Prepare { since, seq0, trig0, af, ae, plan: Plan::Hold, unlock } =
+                        self.shot
+                    {
+                        // Se soltó antes de terminar de enfocar: una sola foto (ya enfocada).
+                        self.shot = Shot::Prepare { since, seq0, trig0, af, ae, plan: Plan::Single, unlock };
+                        self.hold_ended = Some(Instant::now());
+                    }
+                }
+                Action::StartInterval => {
+                    if self.settings.capture == Capture::Photo && matches!(self.shot, Shot::Idle) {
+                        self.interval = Some((Instant::now(), 0));
+                        let (n, t) = (self.settings.interval_count, self.settings.interval_s);
+                        self.toast(format!("Intervalómetro: {n} fotos, una cada {t} s"));
+                    }
+                }
+                Action::StopInterval => self.interval = None,
+                Action::StartSelfTest => self.start_selftest(),
+                Action::StopSelfTest => self.finish_selftest(true),
+                Action::ClearLog => crate::logbuf::clear(),
             }
         }
     }
@@ -1387,7 +2281,7 @@ impl App {
             .intersect(screen);
         }
         let top_bar = egui::Rect::from_min_size(safe.min, egui::vec2(safe.width(), 52.0));
-        let aspect = if self.settings.capture == Capture::Video { 16.0 / 9.0 } else { 4.0 / 3.0 };
+        let aspect = if self.settings.capture == Capture::Video { 16.0 / 9.0 } else { self.photo_aspect() };
         let shutter = egui::pos2(safe.center().x, safe.max.y - 72.0);
         let modes = egui::Rect::from_center_size(
             egui::pos2(safe.center().x, shutter.y - 70.0),
@@ -1424,9 +2318,10 @@ impl App {
         let cur_gen = self.cam.as_ref().map(|c| c.generation());
         let preview = self.preview.filter(|p| Some(p.generation) == cur_gen);
         let info = self.info().cloned();
-        let scene = self.settings.scene;
         let video = self.settings.capture == Capture::Video;
         let want_analysis = self.analysis_at.elapsed() > Duration::from_millis(200);
+        let peaking_on = self.peaking_on();
+        let loupe = self.loupe();
         let want_thumb = self.want_thumb;
         let mut analysis_px = None;
         let mut thumb_px = None;
@@ -1440,13 +2335,20 @@ impl App {
                     rect: [r.min.x * ppp, r.min.y * ppp, r.width() * ppp, r.height() * ppp],
                     ms,
                     mt,
-                    peaking: self.settings.peaking
-                        || scene == Scene::Insects
-                        || (scene == Scene::Pro && self.pro.focus.is_some()),
+                    peaking: peaking_on,
                     zebra: self.settings.zebra,
+                    peak_color: self.settings.peaking_rgb(),
                 };
                 if self.screen == Screen::Camera {
                     gfx.draw_preview(&buf, &style);
+                    // Lupa al mover el enfoque a mano: la zona de enfoque ampliada ×3.
+                    if let Some(l) = loupe {
+                        let (c, dst) = l;
+                        let half = (1.0 / 6.0, 1.0 / 6.0);
+                        let c = (c.0.clamp(half.0, 1.0 - half.0), c.1.clamp(half.1, 1.0 - half.1));
+                        let d = [dst.min.x * ppp, dst.min.y * ppp, dst.width() * ppp, dst.height() * ppp];
+                        gfx.draw_loupe(&buf, &style, d, c, half);
+                    }
                 }
                 let (aw, ah) = if video { (36, 64) } else { (48, 64) };
                 if want_analysis {
@@ -1493,12 +2395,42 @@ impl App {
         self.handle_actions();
     }
 
+    /// Contorno de enfoque: siempre (si se pidió), en escenas de cerca, o mientras se enfoca a mano.
+    pub fn peaking_on(&self) -> bool {
+        let s = &self.settings;
+        s.peaking
+            || (s.scene.close_up() && s.peaking_closeup)
+            || self.mf_adjusting()
+            || (s.scene == Scene::Pro && self.mf.is_some())
+    }
+
+    pub fn mf_adjusting(&self) -> bool {
+        self.mf_at.map(|t| t.elapsed() < Duration::from_millis(2500)).unwrap_or(false)
+    }
+
+    /// Lupa: (centro en la vista previa, rectángulo en pantalla) mientras se enfoca a mano.
+    pub fn loupe(&self) -> Option<((f32, f32), egui::Rect)> {
+        if !self.mf_adjusting() || self.screen != Screen::Camera {
+            return None;
+        }
+        let pr = self.layout.preview;
+        let side = (pr.width() * 0.42).min(170.0);
+        let dst =
+            egui::Rect::from_min_size(egui::pos2(pr.min.x + 10.0, pr.min.y + 64.0), egui::vec2(side, side));
+        let c = self.focus.map(|f| f.uv).unwrap_or((0.5, 0.5));
+        Some((c, dst))
+    }
+
     fn animating(&self) -> bool {
         self.is_recording()
             || !matches!(self.shot, Shot::Idle)
             || self.flash_at.map(|t| t.elapsed() < Duration::from_millis(400)).unwrap_or(false)
             || self.toasts.iter().any(|(_, t)| t.elapsed() < Duration::from_secs(3))
             || matches!(self.updater.get(), UpdState::Checking | UpdState::Downloading { .. })
+            || self.interval.is_some()
+            || self.selftest.is_some()
+            || self.shutter_down.is_some()
+            || self.mf_adjusting()
     }
 
     fn poll_timeout(&self) -> Duration {
@@ -1542,7 +2474,8 @@ impl App {
             Keycode::VolumeUp | Keycode::VolumeDown | Keycode::Camera
                 if self.settings.volume_shutter
                     && self.screen == Screen::Camera
-                    && self.perm == Perm::Granted =>
+                    && self.perm == Perm::Granted
+                    && self.selftest.is_none() =>
             {
                 if k.action() == KeyAction::Down && k.repeat_count() == 0 {
                     self.actions.push(Action::Shutter);
@@ -1551,7 +2484,13 @@ impl App {
                 InputStatus::Handled
             }
             Keycode::Back => {
-                if self.screen == Screen::Settings {
+                if self.selftest.is_some() {
+                    if k.action() == KeyAction::Up {
+                        self.actions.push(Action::StopSelfTest);
+                        self.redraw = true;
+                    }
+                    InputStatus::Handled
+                } else if self.screen != Screen::Camera {
                     if k.action() == KeyAction::Up {
                         self.actions.push(Action::CloseSettings);
                         self.redraw = true;
@@ -1577,14 +2516,26 @@ impl App {
             match ev {
                 AppEvent::Saved { uri, mime, video, name } => {
                     log::info!("Guardado: {name}");
+                    if let Some(t) = self.selftest.as_mut() {
+                        t.saved += 1;
+                        self.test_media.push(uri.clone());
+                    }
                     self.last_media = Some((uri, mime));
                     if video {
                         self.toast("Video guardado en la galería");
                     }
                 }
-                AppEvent::Error(m) | AppEvent::Info(m) => self.toast(m),
+                AppEvent::Error(m) => {
+                    if let Some(t) = self.selftest.as_mut() {
+                        t.error = Some(m.clone());
+                    }
+                    self.toast(m)
+                }
+                AppEvent::Info(m) => self.toast(m),
                 AppEvent::JpegArrived => {
-                    if let Shot::Capturing { since, remaining } = self.shot {
+                    if let Some(h) = self.hold.as_mut() {
+                        h.inflight = h.inflight.saturating_sub(1);
+                    } else if let Shot::Capturing { since, remaining } = self.shot {
                         self.shot = if remaining <= 1 {
                             Shot::Idle
                         } else {
@@ -1609,10 +2560,17 @@ impl App {
                     self.rec = None;
                     self.rec_finishing = false;
                     self.configured = None; // quitar la superficie del codificador
-                    if let Some(m) = message {
-                        self.toast(m);
+                    let fail = if let Some(m) = message {
+                        self.toast(m.clone());
+                        (!ok).then_some(m)
                     } else if !ok {
                         self.toast("La grabación falló.");
+                        Some("La grabación falló.".to_string())
+                    } else {
+                        None
+                    };
+                    if let (Some(t), Some(m)) = (self.selftest.as_mut(), fail) {
+                        t.error = Some(m);
                     }
                 }
                 AppEvent::UpdateChanged => {
@@ -1646,6 +2604,14 @@ impl App {
         }
         self.drain_events();
         self.update_shot();
+        if self.hold.is_some()
+            && let Some(info) = self.info().cloned()
+        {
+            self.hold_step(&info);
+        }
+        if self.selftest.is_some() {
+            self.selftest_step();
+        }
         if !self.actions.is_empty() {
             self.handle_actions();
         }
@@ -1653,6 +2619,218 @@ impl App {
         if self.redraw || due || self.animating() {
             self.render();
         }
+    }
+
+    // ------------------------------------------------------------------ Autoprueba
+
+    /// Prueba cada escena en foto y en video, y anota qué funcionó.
+    fn start_selftest(&mut self) {
+        if self.selftest.is_some() || self.rec.is_some() || self.busy_capturing() {
+            self.toast("Espera a que termine la foto o el video actual.");
+            return;
+        }
+        if self.perm != Perm::Granted {
+            self.toast("Primero da permiso de cámara.");
+            return;
+        }
+        let mut cases = Vec::new();
+        for cap in [Capture::Photo, Capture::Video] {
+            for sc in Scene::ALL {
+                let label = match cap {
+                    Capture::Photo => format!("{} {} · foto", sc.icon(), sc.label()),
+                    Capture::Video => format!("{} {} · video", sc.icon(), sc.label()),
+                };
+                cases.push(TestCase { label, capture: cap, scene: sc, state: TestState::Pending });
+            }
+        }
+        let restore = self.settings.clone();
+        self.interval = None;
+        self.screen = Screen::Camera;
+        self.test_media.clear();
+        self.settings.flash = Flash::Off;
+        self.settings.timer_s = 0;
+        self.settings.video_kind = VideoKind::Normal;
+        log::info!("Autoprueba: {} pruebas", cases.len());
+        let now = Instant::now();
+        self.selftest = Some(SelfTest {
+            cases,
+            idx: 0,
+            phase: TestPhase::Prepare { since: now },
+            saved: 0,
+            frames_at_start: 0,
+            started: now,
+            restore,
+            error: None,
+        });
+        self.selftest_apply_case();
+    }
+
+    fn selftest_apply_case(&mut self) {
+        let frames = self.shared.preview_frames.load(std::sync::atomic::Ordering::Relaxed);
+        let Some(t) = self.selftest.as_mut() else { return };
+        let Some(case) = t.cases.get_mut(t.idx) else { return };
+        case.state = TestState::Running;
+        let (cap, scene) = (case.capture, case.scene);
+        t.phase = TestPhase::Prepare { since: Instant::now() };
+        t.saved = 0;
+        t.error = None;
+        t.frames_at_start = frames;
+        log::info!("Autoprueba {}: {:?} {:?}", t.idx + 1, scene, cap);
+        self.settings.capture = cap;
+        self.set_scene(scene);
+    }
+
+    fn selftest_result(&mut self, ok: bool, msg: String) {
+        let Some(t) = self.selftest.as_mut() else { return };
+        if let Some(c) = t.cases.get_mut(t.idx) {
+            log::info!("Autoprueba {}: {} → {} {msg}", t.idx + 1, c.label, if ok { "bien" } else { "FALLÓ" });
+            c.state = if ok { TestState::Ok(msg) } else { TestState::Failed(msg) };
+        }
+        t.idx += 1;
+        if t.idx >= t.cases.len() {
+            self.finish_selftest(false);
+        } else {
+            self.selftest_apply_case();
+        }
+    }
+
+    /// El último aviso mostrado desde `since` (para explicar un fallo).
+    fn toast_since(&self, since: Instant) -> Option<String> {
+        self.toasts.iter().rev().find(|(_, t)| *t >= since).map(|(m, _)| m.clone())
+    }
+
+    fn selftest_step(&mut self) {
+        let Some(t) = self.selftest.as_ref() else { return };
+        let Some(case) = t.cases.get(t.idx).cloned() else {
+            self.finish_selftest(false);
+            return;
+        };
+        let (phase, saved, error, f0) = (t.phase, t.saved, t.error.clone(), t.frames_at_start);
+        let frames = self.shared.preview_frames.load(std::sync::atomic::Ordering::Relaxed);
+        match phase {
+            TestPhase::Prepare { since } => {
+                let ready = since.elapsed() > Duration::from_millis(1500)
+                    && self.preview.is_some()
+                    && frames >= f0 + 15
+                    && self.cam.as_ref().map(|c| c.has_session()).unwrap_or(false)
+                    && matches!(self.shot, Shot::Idle)
+                    && !self.stackw.is_busy()
+                    && self.rec.is_none();
+                if ready {
+                    let now = Instant::now();
+                    if let Some(t) = self.selftest.as_mut() {
+                        t.phase = match case.capture {
+                            Capture::Photo => TestPhase::Shoot { since: now },
+                            Capture::Video => TestPhase::Recording { since: now },
+                        };
+                        t.frames_at_start = frames;
+                    }
+                    match case.capture {
+                        Capture::Photo => {
+                            self.take_photo();
+                            if matches!(self.shot, Shot::Idle) {
+                                let why = self.toast_since(now).unwrap_or_else(|| "No disparó".into());
+                                self.selftest_result(false, why);
+                            }
+                        }
+                        Capture::Video => {
+                            self.start_recording();
+                            if self.rec.is_none() {
+                                let why =
+                                    self.toast_since(now).unwrap_or_else(|| "No empezó a grabar".into());
+                                self.selftest_result(false, why);
+                            }
+                        }
+                    }
+                } else if since.elapsed() > Duration::from_secs(12) {
+                    let why = self
+                        .cam_status
+                        .clone()
+                        .or_else(|| self.toast_since(since))
+                        .unwrap_or_else(|| "La cámara no quedó lista (sin vista previa)".into());
+                    self.selftest_result(false, why);
+                }
+            }
+            TestPhase::Shoot { since } => {
+                let idle = matches!(self.shot, Shot::Idle) && !self.stackw.is_busy();
+                if let Some(e) = error {
+                    if idle {
+                        self.selftest_result(false, e);
+                    }
+                } else if saved >= 1 && idle {
+                    let preview_ok = frames > f0;
+                    let msg = format!(
+                        "{:.1} s{}",
+                        since.elapsed().as_secs_f32(),
+                        if preview_ok { "" } else { " (la vista previa se detuvo)" }
+                    );
+                    self.selftest_result(preview_ok, msg);
+                } else if since.elapsed() > Duration::from_secs(35) {
+                    let why = self
+                        .toast_since(since)
+                        .unwrap_or_else(|| "No se guardó la foto (tiempo agotado)".into());
+                    self.shot = Shot::Idle;
+                    self.selftest_result(false, why);
+                }
+            }
+            TestPhase::Recording { since } => {
+                if self.rec.is_some() {
+                    if !self.rec_finishing && since.elapsed() > Duration::from_secs(3) {
+                        self.stop_recording();
+                    } else if since.elapsed() > Duration::from_secs(25) {
+                        self.stop_recording();
+                        self.selftest_result(false, "El video no terminó de guardarse".into());
+                    }
+                } else if saved >= 1 {
+                    let msg = format!("{:.1} s", since.elapsed().as_secs_f32());
+                    self.selftest_result(error.is_none(), error.unwrap_or(msg));
+                } else if since.elapsed() > Duration::from_secs(1) {
+                    let why = error
+                        .or_else(|| self.toast_since(since))
+                        .unwrap_or_else(|| "El video no se guardó".into());
+                    self.selftest_result(false, why);
+                }
+            }
+        }
+    }
+
+    fn finish_selftest(&mut self, stopped: bool) {
+        let Some(t) = self.selftest.take() else { return };
+        if self.rec.is_some() {
+            self.stop_recording();
+        }
+        self.interval = None;
+        let restore = t.restore.clone();
+        self.settings = restore;
+        self.selected_cam = None;
+        self.zoom = 1.0;
+        let scene = self.settings.scene;
+        self.set_scene(scene);
+        if self.settings.test_cleanup {
+            for uri in self.test_media.drain(..) {
+                android::media_delete(&uri);
+            }
+            self.last_media = None;
+            self.thumb = None;
+        }
+        self.test_media.clear();
+        let total = t.cases.len();
+        let ok = t.cases.iter().filter(|c| matches!(c.state, TestState::Ok(_))).count();
+        let done =
+            t.cases.iter().filter(|c| !matches!(c.state, TestState::Pending | TestState::Running)).count();
+        log::info!(
+            "Autoprueba terminada: {ok}/{total} bien en {:.0} s{}",
+            t.started.elapsed().as_secs_f32(),
+            if stopped { " (detenida)" } else { "" }
+        );
+        self.last_test = t.cases;
+        self.toast(if stopped {
+            format!("Autoprueba detenida: {ok}/{done} bien")
+        } else {
+            format!("Autoprueba: {ok} de {total} bien")
+        });
+        self.save_settings();
+        self.screen = Screen::Diagnostics;
     }
 
     fn shutdown(&mut self) {
@@ -1670,9 +2848,7 @@ impl App {
 }
 
 pub fn run(app: AndroidApp) {
-    android_logger::init_once(
-        android_logger::Config::default().with_max_level(log::LevelFilter::Info).with_tag("Lente"),
-    );
+    crate::logbuf::init();
     std::panic::set_hook(Box::new(|info| log::error!("Error interno: {info}")));
     android::init(&app);
     android::sound_init(&app);

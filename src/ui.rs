@@ -1,9 +1,10 @@
 //! Interfaz (egui): pantalla de cámara y ajustes. Solo dibuja y junta acciones; la lógica vive
 //! en `app.rs`.
 
-use crate::app::{Action, App, Perm, ProParam, Screen, Shot};
+use crate::app::{Action, App, Perm, ProParam, Screen, Shot, TestState, Wb};
 use crate::camera::{self, val};
-use crate::settings::{Capture, Flash, PhotoRes, Scene, Settings, VideoKind, VideoRes};
+use crate::color::Profile;
+use crate::settings::{Aspect, Capture, Flash, PhotoRes, Scene, Settings, VideoKind, VideoRes};
 use crate::update::UpdState;
 use crate::version;
 use egui::{
@@ -17,7 +18,11 @@ pub const WINE: Color32 = Color32::from_rgb(122, 30, 44);
 pub const REC: Color32 = Color32::from_rgb(229, 57, 53);
 
 pub fn setup_style(ctx: &egui::Context) {
-    ctx.options_mut(|o| o.max_passes = std::num::NonZeroUsize::new(1).expect("1"));
+    ctx.options_mut(|o| {
+        o.max_passes = std::num::NonZeroUsize::new(1).expect("1");
+        // Con el dedo es fácil moverse un poco al tocar: más tolerancia para que el toque cuente.
+        o.input_options.max_click_dist = 14.0;
+    });
     ctx.all_styles_mut(|s| {
         s.visuals = egui::Visuals::dark();
         s.visuals.panel_fill = Color32::from_rgb(16, 13, 13);
@@ -140,8 +145,24 @@ pub fn draw(app: &mut App, ctx: &egui::Context) {
     match app.screen {
         Screen::Camera => camera_screen(app, ctx),
         Screen::Settings => settings_screen(app, ctx),
+        Screen::Diagnostics => diagnostics_screen(app, ctx),
     }
 }
+
+fn af_state_name(s: u8) -> &'static str {
+    match s {
+        val::AF_STATE_INACTIVE => "quieto",
+        val::AF_STATE_PASSIVE_SCAN => "buscando (continuo)",
+        val::AF_STATE_PASSIVE_FOCUSED => "enfocado (continuo)",
+        val::AF_STATE_ACTIVE_SCAN => "buscando",
+        val::AF_STATE_FOCUSED_LOCKED => "enfocado",
+        val::AF_STATE_NOT_FOCUSED_LOCKED => "sin enfoque",
+        _ => "sin enfoque (continuo)",
+    }
+}
+
+const FOCUS_OK: Color32 = Color32::from_rgb(120, 220, 120);
+const FOCUS_BAD: Color32 = Color32::from_rgb(255, 120, 90);
 
 // ====================================================================== Cámara
 
@@ -153,6 +174,7 @@ fn camera_screen(app: &mut App, ctx: &egui::Context) {
         let recording = app.is_recording();
         let busy = app.busy_capturing();
         let info = app.info().cloned();
+        let testing = app.selftest.is_some();
 
         // --- Gestos sobre la vista previa (primero, para quedar debajo de los botones).
         let resp = ui.interact(pr, Id::new("vista"), Sense::click_and_drag());
@@ -181,13 +203,7 @@ fn camera_screen(app: &mut App, ctx: &egui::Context) {
 
         // --- Ayudas visuales
         if app.settings.grid {
-            let s = Stroke::new(1.0_f32, Color32::from_white_alpha(90));
-            for k in 1..3 {
-                let x = pr.min.x + pr.width() * k as f32 / 3.0;
-                let y = pr.min.y + pr.height() * k as f32 / 3.0;
-                painter.line_segment([pos2(x, pr.min.y), pos2(x, pr.max.y)], s);
-                painter.line_segment([pos2(pr.min.x, y), pos2(pr.max.x, y)], s);
-            }
+            draw_grid(&painter, pr, app.settings.grid_style);
         }
         if app.settings.level && !app.sensors.motion.flat.load(std::sync::atomic::Ordering::Relaxed) {
             let tilt = app.sensors.motion.tilt();
@@ -222,66 +238,31 @@ fn camera_screen(app: &mut App, ctx: &egui::Context) {
             }
         }
 
+        // --- Lupa del enfoque manual (la imagen la dibuja la GPU; aquí solo el marco)
+        if let Some((_, dst)) = app.loupe() {
+            painter.rect_stroke(dst, 4.0, Stroke::new(2.0_f32, GOLD), StrokeKind::Outside);
+            text_shadow(&painter, dst.left_bottom() + vec2(6.0, -6.0), Align2::LEFT_BOTTOM, "×3", 13.0, GOLD);
+            ctx.request_repaint();
+        }
+
         // --- Enfoque por toque + exposición
         if let (Some(f), Some(info)) = (app.focus, info.as_ref()) {
-            let c = pos2(pr.min.x + f.uv.0 * pr.width(), pr.min.y + f.uv.1 * pr.height());
+            focus_marker(app, ui, &painter, info, f, pr);
+        } else if matches!(app.shot, Shot::Prepare { af: true, .. }) {
+            // Enfocando antes de disparar (sin punto tocado): marca al centro.
             let live = app.live();
-            let focused =
-                matches!(live.af_state, val::AF_STATE_FOCUSED_LOCKED | val::AF_STATE_PASSIVE_FOCUSED);
-            let col = if f.locked || focused { GOLD } else { Color32::WHITE };
-            let t = f.at.elapsed().as_secs_f32();
-            let size = 74.0 - 12.0 * (t * 6.0).min(1.0);
+            let col = focus_color(live.af_state);
             painter.rect_stroke(
-                Rect::from_center_size(c, Vec2::splat(size)),
+                Rect::from_center_size(pr.center(), Vec2::splat(64.0)),
                 4.0,
                 Stroke::new(2.0_f32, col),
                 StrokeKind::Middle,
             );
-            if f.locked {
-                text_shadow(
-                    &painter,
-                    c + vec2(0.0, -size / 2.0 - 12.0),
-                    Align2::CENTER_CENTER,
-                    "🔒 AE/AF",
-                    13.0,
-                    GOLD,
-                );
-            }
-            // Barra de exposición bajo el cuadro (si la exposición es automática).
-            let auto_exposure = app.settings.scene != Scene::Moon
-                && !(app.settings.scene == Scene::Pro && app.pro.manual.is_some());
-            if auto_exposure && info.ae_comp.1 > info.ae_comp.0 && f.at.elapsed() < Duration::from_secs(6) {
-                let w = 190.0;
-                let y = (c.y + size / 2.0 + 26.0).min(lay.overlay_bottom - 60.0);
-                let x0 = (c.x - w / 2.0).clamp(pr.min.x + 10.0, pr.max.x - w - 10.0);
-                let track = Rect::from_min_size(pos2(x0, y - 16.0), vec2(w, 32.0));
-                let r = ui.interact(track, Id::new("ev"), Sense::click_and_drag());
-                let (lo, hi) = info.ae_comp;
-                if (r.dragged() || r.clicked())
-                    && let Some(p) = r.interact_pointer_pos()
-                {
-                    let k = ((p.x - track.min.x) / w).clamp(0.0, 1.0);
-                    app.actions.push(Action::SetEv(lo + ((hi - lo) as f32 * k).round() as i32));
-                }
-                painter.line_segment(
-                    [pos2(x0, y), pos2(x0 + w, y)],
-                    Stroke::new(2.0_f32, Color32::from_white_alpha(150)),
-                );
-                let k = (app.ev - lo) as f32 / (hi - lo) as f32;
-                let knob = pos2(x0 + k * w, y);
-                painter.circle_filled(knob, 9.0, GOLD);
-                text_shadow(
-                    &painter,
-                    knob + vec2(0.0, 20.0),
-                    Align2::CENTER_CENTER,
-                    &format!("☀ {}", fmt_ev(app.ev, info.ae_step)),
-                    13.0,
-                    Color32::WHITE,
-                );
-            }
+            ctx.request_repaint();
         }
 
         // --- Datos de exposición
+        let pro_rect = (app.settings.scene == Scene::Pro).then(|| pro_panel_rect(app, pr));
         if let Some(info) = info.as_ref() {
             let live = app.live();
             if live.iso > 0 {
@@ -291,13 +272,20 @@ fn camera_screen(app: &mut App, ctx: &egui::Context) {
                     fmt_exposure(live.exposure_ns),
                     if live.aperture > 0.0 { live.aperture } else { info.aperture }
                 );
-                if matches!(app.settings.scene, Scene::Insects | Scene::Pro) && info.min_focus > 0.0 {
+                let show_focus =
+                    app.settings.scene.close_up() || app.settings.scene == Scene::Pro || app.mf.is_some();
+                if show_focus && info.min_focus > 0.0 {
                     s.push_str(&format!("   ⌖ {}", fmt_focus(live.focus_dist)));
                 }
-                let y = if app.settings.scene == Scene::Pro {
-                    lay.overlay_bottom - 160.0
-                } else {
-                    lay.overlay_bottom - 56.0
+                if let Wb::Kelvin(k) = app.pro.wb
+                    && app.settings.scene == Scene::Pro
+                {
+                    s.push_str(&format!("   {k} K"));
+                }
+                let y = match pro_rect {
+                    Some(r) => r.min.y - 6.0,
+                    None if app.mf_panel => lay.overlay_bottom - 104.0,
+                    None => lay.overlay_bottom - 56.0,
                 };
                 text_shadow(
                     &painter,
@@ -315,13 +303,42 @@ fn camera_screen(app: &mut App, ctx: &egui::Context) {
             zoom_chips(app, ui, info, pr);
         }
 
+        // --- Herramientas de la escena (columna derecha) y barra de enfoque manual
+        if !testing && let Some(info) = info.as_ref() {
+            {
+                scene_tools(app, ui, info, pr, recording || busy);
+                if app.mf_panel && app.settings.scene != Scene::Pro && info.can_manual_focus() {
+                    focus_bar(app, ui, info, pr);
+                }
+            }
+        }
+
+        // --- Explicación del contorno de enfoque
+        if app.peaking_on()
+            && let Some(t) = app.legend_at
+            && t.elapsed() < Duration::from_secs(6)
+        {
+            let color = peaking_color_name(app.settings.peaking_color);
+            let text = format!("◎ Contorno de enfoque: lo nítido se marca en {color}. Tócalo para apagarlo.");
+            let galley = painter.layout(text, FontId::proportional(13.0), Color32::WHITE, pr.width() - 90.0);
+            let y = lay.overlay_bottom - 112.0 - if app.mf_panel { 50.0 } else { 0.0 };
+            let bg = Rect::from_min_size(
+                pos2(pr.min.x + 10.0, y - galley.size().y - 12.0),
+                galley.size() + vec2(20.0, 12.0),
+            );
+            painter.rect_filled(bg, 10.0, Color32::from_black_alpha(150));
+            painter.galley(bg.min + vec2(10.0, 6.0), galley, Color32::WHITE);
+            ctx.request_repaint_after(Duration::from_millis(500));
+        }
+
         // --- Pista de escena / sugerencia
         let hint = app.settings.scene.hint(app.settings.capture);
         if let Some(t) = app.hint_at
             && t.elapsed() < Duration::from_secs(5)
             && !hint.is_empty()
+            && app.loupe().is_none()
         {
-            let r = Rect::from_min_size(pr.min + vec2(12.0, 64.0), vec2(pr.width() - 24.0, 10.0));
+            let r = Rect::from_min_size(pr.min + vec2(12.0, 64.0), vec2(pr.width() - 80.0, 10.0));
             let galley = painter.layout(
                 hint.to_string(),
                 FontId::proportional(14.0),
@@ -336,6 +353,8 @@ fn camera_screen(app: &mut App, ctx: &egui::Context) {
             && since.elapsed() > Duration::from_millis(1500)
             && !busy
             && !recording
+            && !testing
+            && app.interval.is_none()
         {
             let label = format!("{}  ¿Modo {}?", s.icon(), s.label());
             let c = pos2(pr.center().x, pr.min.y + 30.0);
@@ -358,6 +377,55 @@ fn camera_screen(app: &mut App, ctx: &egui::Context) {
             } else if resp.clicked() {
                 app.actions.push(Action::AcceptSuggestion(s));
             }
+        }
+
+        // --- Intervalómetro en marcha
+        if let Some((next, done)) = app.interval {
+            let left = next.saturating_duration_since(Instant::now()).as_secs_f32().ceil() as u32;
+            let label = format!("⏲ {}/{} · próxima en {} s", done, app.settings.interval_count, left);
+            let c = pos2(pr.center().x - 20.0, pr.min.y + 30.0);
+            let r = Rect::from_center_size(c, vec2(230.0, 36.0));
+            painter.rect_filled(r, 18.0, Color32::from_black_alpha(170));
+            painter.text(c - vec2(12.0, 0.0), Align2::CENTER_CENTER, label, FontId::proportional(14.0), GOLD);
+            let xr = Rect::from_center_size(pos2(r.max.x - 20.0, c.y), Vec2::splat(34.0));
+            painter.text(xr.center(), Align2::CENTER_CENTER, "■", FontId::proportional(15.0), Color32::WHITE);
+            if ui.interact(xr, Id::new("intervalo_x"), Sense::click()).clicked() {
+                app.actions.push(Action::StopInterval);
+            }
+            ctx.request_repaint_after(Duration::from_millis(250));
+        }
+
+        // --- Autoprueba en marcha
+        if let Some(t) = app.selftest.as_ref() {
+            let n = t.cases.len();
+            let label = t.cases.get(t.idx).map(|c| c.label.clone()).unwrap_or_default();
+            let r =
+                Rect::from_center_size(pos2(pr.center().x, pr.min.y + 44.0), vec2(pr.width() - 40.0, 64.0));
+            painter.rect_filled(r, 14.0, Color32::from_rgba_premultiplied(24, 18, 18, 230));
+            painter.text(
+                r.min + vec2(14.0, 18.0),
+                Align2::LEFT_CENTER,
+                format!("Autoprueba {}/{}  ·  {}", (t.idx + 1).min(n), n, label),
+                FontId::proportional(14.0),
+                Color32::WHITE,
+            );
+            let bar = Rect::from_min_size(r.min + vec2(14.0, 38.0), vec2(r.width() - 110.0, 8.0));
+            painter.rect_filled(bar, 4.0, Color32::from_white_alpha(40));
+            let k = t.idx as f32 / n.max(1) as f32;
+            painter.rect_filled(Rect::from_min_size(bar.min, vec2(bar.width() * k, 8.0)), 4.0, GOLD);
+            let sr = Rect::from_center_size(pos2(r.max.x - 46.0, r.center().y + 8.0), vec2(80.0, 30.0));
+            painter.rect_filled(sr, 15.0, WINE);
+            painter.text(
+                sr.center(),
+                Align2::CENTER_CENTER,
+                "Detener",
+                FontId::proportional(13.0),
+                Color32::WHITE,
+            );
+            if ui.interact(sr, Id::new("autoprueba_x"), Sense::click()).clicked() {
+                app.actions.push(Action::StopSelfTest);
+            }
+            ctx.request_repaint_after(Duration::from_millis(200));
         }
 
         // --- Estados de disparo
@@ -413,6 +481,11 @@ fn camera_screen(app: &mut App, ctx: &egui::Context) {
                 );
                 ctx.request_repaint();
             }
+            Shot::Capturing { .. } if app.hold.is_some() => {
+                let n = app.hold.map(|h| h.taken).unwrap_or(0);
+                text_shadow(&painter, pr.center(), Align2::CENTER_CENTER, &n.to_string(), 64.0, GOLD);
+                ctx.request_repaint();
+            }
             _ => {}
         }
         if let Some(t) = app.flash_at {
@@ -452,6 +525,27 @@ fn camera_screen(app: &mut App, ctx: &egui::Context) {
                 FontId::proportional(15.0),
                 Color32::WHITE,
             );
+            // Nivel del micrófono.
+            if r.cfg.audio && r.cfg.kind == VideoKind::Normal && !app.rec_finishing {
+                let lvl = r.ctl.level.load(std::sync::atomic::Ordering::Relaxed) as f32 / 1000.0;
+                let bar = Rect::from_min_size(
+                    pos2(rect.min.x + 30.0, rect.max.y + 4.0),
+                    vec2(rect.width() - 60.0, 4.0),
+                );
+                painter.rect_filled(bar, 2.0, Color32::from_white_alpha(40));
+                let col = if lvl > 0.95 {
+                    REC
+                } else if lvl > 0.7 {
+                    GOLD
+                } else {
+                    FOCUS_OK
+                };
+                painter.rect_filled(
+                    Rect::from_min_size(bar.min, vec2(bar.width() * lvl.sqrt(), 4.0)),
+                    2.0,
+                    col,
+                );
+            }
         }
 
         // --- Barra superior
@@ -460,15 +554,15 @@ fn camera_screen(app: &mut App, ctx: &egui::Context) {
         }
 
         // --- Panel Pro
-        if app.settings.scene == Scene::Pro
-            && let Some(info) = info.as_ref()
+        if let (Some(info), Some(r)) = (info.as_ref(), pro_rect)
+            && !testing
         {
-            pro_panel(app, ui, info, pr);
+            pro_panel(app, ui, info, r);
         }
 
         // --- Escenas y modo
-        scene_row(app, ui, recording || busy);
-        mode_row(app, ui, recording || busy);
+        scene_row(app, ui, recording || busy || testing);
+        mode_row(app, ui, recording || busy || testing);
 
         // --- Botones de abajo
         bottom_controls(app, ui, video, recording);
@@ -480,7 +574,7 @@ fn camera_screen(app: &mut App, ctx: &egui::Context) {
         if let Some((msg, t)) = app.toasts.last()
             && t.elapsed() < Duration::from_millis(2800)
         {
-            let y = lay.overlay_bottom - 84.0;
+            let y = lay.overlay_bottom - 84.0 - if app.mf_panel { 50.0 } else { 0.0 };
             let galley = painter.layout(
                 msg.clone(),
                 FontId::proportional(15.0),
@@ -494,6 +588,323 @@ fn camera_screen(app: &mut App, ctx: &egui::Context) {
     });
 }
 
+fn draw_grid(painter: &egui::Painter, pr: Rect, style: u8) {
+    let s = Stroke::new(1.0_f32, Color32::from_white_alpha(90));
+    let fracs: &[f32] = match style {
+        2 => &[0.25, 0.5, 0.75],
+        3 => &[0.382, 0.618],
+        _ => &[1.0 / 3.0, 2.0 / 3.0],
+    };
+    for k in fracs {
+        let x = pr.min.x + pr.width() * k;
+        let y = pr.min.y + pr.height() * k;
+        painter.line_segment([pos2(x, pr.min.y), pos2(x, pr.max.y)], s);
+        painter.line_segment([pos2(pr.min.x, y), pos2(pr.max.x, y)], s);
+    }
+}
+
+fn focus_color(af_state: u8) -> Color32 {
+    match af_state {
+        val::AF_STATE_FOCUSED_LOCKED | val::AF_STATE_PASSIVE_FOCUSED => FOCUS_OK,
+        val::AF_STATE_NOT_FOCUSED_LOCKED => FOCUS_BAD,
+        _ => Color32::WHITE,
+    }
+}
+
+fn peaking_color_name(c: u8) -> &'static str {
+    match c {
+        1 => "amarillo",
+        2 => "verde",
+        3 => "azul",
+        4 => "blanco",
+        _ => "rojo",
+    }
+}
+
+/// Cuadro de enfoque con el estado real del enfoque (buscando, enfocado, sin enfoque) y la barra
+/// de exposición.
+fn focus_marker(
+    app: &mut App,
+    ui: &mut Ui,
+    painter: &egui::Painter,
+    info: &camera::CamInfo,
+    f: crate::app::Focus,
+    pr: Rect,
+) {
+    let lay = app.layout;
+    let c = pos2(pr.min.x + f.uv.0 * pr.width(), pr.min.y + f.uv.1 * pr.height());
+    let live = app.live();
+    let t = f.at.elapsed().as_secs_f32();
+    // Hasta que la cámara confirme el toque, el estado que reporta es el anterior.
+    let confirmed = live.af_triggers != f.trig0 || t > 0.8;
+    let scanning =
+        !confirmed || matches!(live.af_state, val::AF_STATE_ACTIVE_SCAN | val::AF_STATE_PASSIVE_SCAN);
+    let manual = app.mf.is_some() || !info.has_autofocus();
+    let col = if manual {
+        Color32::WHITE
+    } else if f.locked && !scanning {
+        GOLD
+    } else {
+        focus_color(live.af_state)
+    };
+    let pulse = if scanning && !manual { 4.0 * (t * 12.0).sin() } else { 0.0 };
+    let size = 74.0 - 12.0 * (t * 6.0).min(1.0) + pulse;
+    painter.rect_stroke(
+        Rect::from_center_size(c, Vec2::splat(size)),
+        4.0,
+        Stroke::new(2.0_f32, col),
+        StrokeKind::Middle,
+    );
+    if scanning {
+        ui.ctx().request_repaint();
+    }
+    let label = if f.locked {
+        Some(("🔒 AE/AF".to_string(), GOLD))
+    } else if manual || !confirmed || t > 4.0 {
+        None
+    } else if live.af_state == val::AF_STATE_FOCUSED_LOCKED {
+        Some((format!("✔ {}", fmt_focus(live.focus_dist)), FOCUS_OK))
+    } else if live.af_state == val::AF_STATE_NOT_FOCUSED_LOCKED {
+        let msg = if app.settings.scene.close_up() {
+            "Muy cerca: aléjate un poco"
+        } else {
+            "No enfocó: toca otra vez"
+        };
+        Some((msg.to_string(), FOCUS_BAD))
+    } else {
+        None
+    };
+    if let Some((text, color)) = label {
+        text_shadow(painter, c + vec2(0.0, -size / 2.0 - 12.0), Align2::CENTER_CENTER, &text, 13.0, color);
+    }
+    // Barra de exposición bajo el cuadro (si la exposición es automática).
+    let auto_exposure = app.settings.scene != Scene::Moon
+        && !(app.settings.scene == Scene::Pro && app.pro.iso.is_some() && app.pro.shutter.is_some());
+    if auto_exposure && info.ae_comp.1 > info.ae_comp.0 && f.at.elapsed() < Duration::from_secs(6) {
+        let w = 190.0;
+        let y = (c.y + size / 2.0 + 26.0).min(lay.overlay_bottom - 60.0);
+        let x0 = (c.x - w / 2.0).clamp(pr.min.x + 10.0, pr.max.x - w - 10.0);
+        let track = Rect::from_min_size(pos2(x0, y - 16.0), vec2(w, 32.0));
+        let r = ui.interact(track, Id::new("ev"), Sense::click_and_drag());
+        let (lo, hi) = info.ae_comp;
+        if (r.dragged() || r.clicked())
+            && let Some(p) = r.interact_pointer_pos()
+        {
+            let k = ((p.x - track.min.x) / w).clamp(0.0, 1.0);
+            app.actions.push(Action::SetEv(lo + ((hi - lo) as f32 * k).round() as i32));
+        }
+        painter.line_segment(
+            [pos2(x0, y), pos2(x0 + w, y)],
+            Stroke::new(2.0_f32, Color32::from_white_alpha(150)),
+        );
+        let k = (app.ev - lo) as f32 / (hi - lo) as f32;
+        let knob = pos2(x0 + k * w, y);
+        painter.circle_filled(knob, 9.0, GOLD);
+        text_shadow(
+            painter,
+            knob + vec2(0.0, 20.0),
+            Align2::CENTER_CENTER,
+            &format!("☀ {}", fmt_ev(app.ev, info.ae_step)),
+            13.0,
+            Color32::WHITE,
+        );
+    }
+}
+
+/// Botoncito con texto para la columna de herramientas.
+fn tool_button(ui: &mut Ui, id: &str, center: Pos2, label: &str, active: bool, enabled: bool) -> bool {
+    let r = 18.0;
+    let rect = Rect::from_center_size(center, Vec2::splat(r * 2.0 + 6.0));
+    let resp = ui.interact(rect, Id::new(id), if enabled { Sense::click() } else { Sense::hover() });
+    let p = ui.painter();
+    let bg = if active { GOLD } else { Color32::from_black_alpha(125) };
+    p.circle_filled(center, r, if resp.is_pointer_button_down_on() { bg.gamma_multiply(0.7) } else { bg });
+    let fg = if !enabled {
+        Color32::from_gray(110)
+    } else if active {
+        Color32::BLACK
+    } else {
+        Color32::WHITE
+    };
+    let size = if label.chars().count() > 2 { 11.0 } else { 17.0 };
+    p.text(center, Align2::CENTER_CENTER, label, FontId::proportional(size), fg);
+    enabled && resp.clicked()
+}
+
+/// Herramientas de cada escena en una columna a la derecha de la vista previa.
+fn scene_tools(app: &mut App, ui: &mut Ui, info: &camera::CamInfo, pr: Rect, locked: bool) {
+    let x = pr.max.x - 28.0;
+    let mut y = pr.min.y + 72.0;
+    let step = 46.0;
+    let photo = app.settings.capture == Capture::Photo;
+    let scene = app.settings.scene;
+    let mut changed = false;
+
+    // Contorno de enfoque (no se quita: se puede apagar y volver a prender).
+    let closeup = scene.close_up();
+    let on =
+        if closeup { app.settings.peaking_closeup || app.settings.peaking } else { app.settings.peaking };
+    if tool_button(ui, "t_contorno", pos2(x, y), "◎", on, true) {
+        if closeup {
+            app.settings.peaking_closeup = !on;
+            if on {
+                app.settings.peaking = false;
+            }
+        } else {
+            app.settings.peaking = !on;
+        }
+        app.legend_at = Some(Instant::now());
+        app.toast(if on { "Contorno de enfoque apagado" } else { "Contorno de enfoque encendido" });
+        changed = true;
+    }
+    y += step;
+
+    // Enfoque manual (en Pro está en su panel).
+    if info.can_manual_focus() && scene != Scene::Pro {
+        if tool_button(ui, "t_enfoque", pos2(x, y), "⌖", app.mf_panel || app.mf.is_some(), true) {
+            app.mf_panel = !app.mf_panel;
+            if !app.mf_panel && app.mf.is_some() {
+                app.actions.push(Action::ManualFocus(None));
+            }
+        }
+        y += step;
+    }
+
+    if photo {
+        match scene {
+            Scene::Auto => {
+                if tool_button(ui, "t_hdr", pos2(x, y), "HDR", app.settings.hdr_auto, !locked) {
+                    app.settings.hdr_auto = !app.settings.hdr_auto;
+                    let on = app.settings.hdr_auto;
+                    app.toast(if on {
+                        "HDR: junta 5 tomas para proteger el cielo y aclarar sombras"
+                    } else {
+                        "HDR apagado"
+                    });
+                    changed = true;
+                }
+                y += step;
+            }
+            Scene::Insects => {
+                let n = app.settings.burst_count;
+                if tool_button(ui, "t_rafaga", pos2(x, y), &format!("×{n}"), n > 1, !locked) {
+                    app.settings.burst_count = match n {
+                        0..=1 => 3,
+                        2..=3 => 5,
+                        4..=5 => 10,
+                        _ => 1,
+                    };
+                    let n = app.settings.burst_count;
+                    app.toast(if n == 1 {
+                        "Una foto por toque".to_string()
+                    } else {
+                        format!("Ráfaga de {n} fotos por toque")
+                    });
+                    changed = true;
+                }
+                y += step;
+            }
+            Scene::Macro | Scene::Plants if info.can_manual_focus() => {
+                if tool_button(ui, "t_apilar", pos2(x, y), "⧉", app.settings.focus_stack, !locked) {
+                    app.settings.focus_stack = !app.settings.focus_stack;
+                    let on = app.settings.focus_stack;
+                    app.toast(if on {
+                        "Apilar enfoque: 8 tomas de cerca a lejos, todo nítido (no muevas el celular)"
+                    } else {
+                        "Apilar enfoque apagado"
+                    });
+                    changed = true;
+                }
+                y += step;
+            }
+            Scene::Pro => {
+                if info.raw_size().is_some() {
+                    if tool_button(ui, "t_raw", pos2(x, y), "RAW", app.settings.raw, !locked) {
+                        app.settings.raw = !app.settings.raw;
+                        let on = app.settings.raw;
+                        app.toast(if on { "RAW: también se guarda un DNG" } else { "RAW apagado" });
+                        changed = true;
+                    }
+                    y += step;
+                }
+                let b = app.settings.bracket;
+                let label = if b == 0 { "AEB".to_string() } else { format!("±{b}") };
+                if tool_button(ui, "t_aeb", pos2(x, y), &label, b > 0, !locked) {
+                    app.settings.bracket = match b {
+                        0 => 3,
+                        3 => 5,
+                        _ => 0,
+                    };
+                    let b = app.settings.bracket;
+                    app.toast(if b == 0 {
+                        "Horquillado apagado".to_string()
+                    } else {
+                        format!("Horquillado: {b} fotos con distinta exposición")
+                    });
+                    changed = true;
+                }
+                y += step;
+            }
+            _ => {}
+        }
+        // Intervalómetro (todas las escenas de foto).
+        let running = app.interval.is_some();
+        if tool_button(ui, "t_intervalo", pos2(x, y), "⏲", running, !locked || running) {
+            app.actions.push(if running { Action::StopInterval } else { Action::StartInterval });
+        }
+    }
+    if changed {
+        app.actions.push(Action::SettingsChanged);
+    }
+}
+
+/// Barra de enfoque manual (cualquier escena): ∞ a la izquierda, lo más cerca a la derecha.
+fn focus_bar(app: &mut App, ui: &mut Ui, info: &camera::CamInfo, pr: Rect) {
+    let y = app.layout.overlay_bottom - 74.0;
+    let r = Rect::from_min_max(pos2(pr.min.x + 10.0, y - 22.0), pos2(pr.max.x - 10.0, y + 22.0));
+    ui.painter().rect_filled(r, 16.0, Color32::from_black_alpha(150));
+    let live = app.live();
+    let max = info.min_focus;
+    let d = app.mf.unwrap_or(live.focus_dist.clamp(0.0, max));
+    let track = Rect::from_min_max(pos2(r.min.x + 34.0, y - 18.0), pos2(r.max.x - 110.0, y + 18.0));
+    let resp = ui.interact(track, Id::new("barra_enfoque"), Sense::click_and_drag());
+    if (resp.dragged() || resp.clicked())
+        && let Some(p) = resp.interact_pointer_pos()
+    {
+        let k = ((p.x - track.min.x) / track.width()).clamp(0.0, 1.0);
+        app.actions.push(Action::ManualFocus(Some(k * max)));
+    }
+    let p = ui.painter();
+    p.text(pos2(r.min.x + 18.0, y), Align2::CENTER_CENTER, "∞", FontId::proportional(16.0), Color32::WHITE);
+    p.line_segment(
+        [pos2(track.min.x, y), pos2(track.max.x, y)],
+        Stroke::new(2.0_f32, Color32::from_white_alpha(150)),
+    );
+    let k = if max > 0.0 { d / max } else { 0.0 };
+    let knob = pos2(track.min.x + k * track.width(), y);
+    p.circle_filled(knob, 10.0, if app.mf.is_some() { GOLD } else { Color32::from_gray(200) });
+    p.text(
+        pos2(track.max.x + 34.0, y),
+        Align2::CENTER_CENTER,
+        fmt_focus(d),
+        FontId::proportional(13.0),
+        if app.mf.is_some() { GOLD } else { Color32::WHITE },
+    );
+    let af = Rect::from_center_size(pos2(r.max.x - 28.0, y), vec2(44.0, 30.0));
+    let auto = app.mf.is_none();
+    p.rect_filled(af, 15.0, if auto { GOLD } else { Color32::from_white_alpha(40) });
+    p.text(
+        af.center(),
+        Align2::CENTER_CENTER,
+        "AF",
+        FontId::proportional(14.0),
+        if auto { Color32::BLACK } else { Color32::WHITE },
+    );
+    if ui.interact(af, Id::new("barra_enfoque_af"), Sense::click()).clicked() {
+        app.actions.push(Action::ManualFocus(None));
+    }
+}
+
 fn top_bar(app: &mut App, ui: &mut Ui, video: bool) {
     let r = app.layout.top_bar;
     let y = r.center().y;
@@ -501,6 +912,7 @@ fn top_bar(app: &mut App, ui: &mut Ui, video: bool) {
     let step = r.width() / n;
     let x = |i: f32| r.min.x + step * (i + 0.5);
     let rad = 19.0;
+    let testing = app.selftest.is_some();
     if video {
         let torch = app.settings.flash == Flash::Torch;
         if round_button(ui, "linterna", pos2(x(0.0), y), rad, "🔦", torch, true) {
@@ -518,7 +930,7 @@ fn top_bar(app: &mut App, ui: &mut Ui, video: bool) {
             rad,
             kind_icon,
             app.settings.video_kind != VideoKind::Normal,
-            true,
+            !testing,
         ) {
             app.actions.push(Action::CycleVideoKind);
         }
@@ -538,7 +950,7 @@ fn top_bar(app: &mut App, ui: &mut Ui, video: bool) {
             FontId::proportional(14.0),
             Color32::WHITE,
         );
-        if resp.clicked() {
+        if resp.clicked() && !testing {
             app.actions.push(Action::CycleVideoRes);
         }
         let audio_ok = app.settings.video_kind == VideoKind::Normal;
@@ -561,7 +973,7 @@ fn top_bar(app: &mut App, ui: &mut Ui, video: bool) {
         if has_flash && !badge.is_empty() {
             small_badge(ui, pos2(x(0.0), y), badge);
         }
-        if round_button(ui, "timer", pos2(x(1.0), y), rad, "⏱", app.settings.timer_s > 0, true) {
+        if round_button(ui, "timer", pos2(x(1.0), y), rad, "⏱", app.settings.timer_s > 0, !testing) {
             app.actions.push(Action::CycleTimer);
         }
         if app.settings.timer_s > 0 {
@@ -570,17 +982,30 @@ fn top_bar(app: &mut App, ui: &mut Ui, video: bool) {
         if round_button(ui, "grid", pos2(x(2.0), y), rad, "⊞", app.settings.grid, true) {
             app.actions.push(Action::ToggleGrid);
         }
-        let hdr = match app.settings.scene {
-            Scene::Night | Scene::Sunset | Scene::Moon => "★",
-            _ => "",
-        };
-        if !hdr.is_empty() {
-            let c = pos2(x(3.0), y);
-            ui.painter().text(c, Align2::CENTER_CENTER, "★ Apilado", FontId::proportional(13.0), GOLD);
+        // Proporción de la foto.
+        let label = app.settings.photo_aspect.label();
+        let rr = Rect::from_center_size(pos2(x(3.0), y), vec2(step - 14.0, 32.0));
+        let locked = app.busy_capturing() || testing;
+        let resp =
+            ui.interact(rr, Id::new("proporcion"), if locked { Sense::hover() } else { Sense::click() });
+        ui.painter().rect_filled(rr, 16.0, Color32::from_black_alpha(115));
+        ui.painter().text(
+            rr.center(),
+            Align2::CENTER_CENTER,
+            label,
+            FontId::proportional(14.0),
+            Color32::WHITE,
+        );
+        if resp.clicked() {
+            app.settings.photo_aspect = match app.settings.photo_aspect {
+                Aspect::R4x3 => Aspect::R16x9,
+                Aspect::R16x9 => Aspect::R4x3,
+            };
+            app.actions.push(Action::SettingsChanged);
         }
     }
     let update_ready = matches!(app.updater.get(), UpdState::Available(_) | UpdState::Ready { .. });
-    if round_button(ui, "ajustes", pos2(x(4.0), y), rad, "⚙", false, true) {
+    if round_button(ui, "ajustes", pos2(x(4.0), y), rad, "⚙", false, !testing) {
         app.actions.push(Action::OpenSettings);
     }
     if update_ready {
@@ -591,7 +1016,7 @@ fn top_bar(app: &mut App, ui: &mut Ui, video: bool) {
 fn zoom_chips(app: &mut App, ui: &mut Ui, info: &camera::CamInfo, pr: Rect) {
     let Some(main) = app.main_index() else { return };
     let current = app.cam.as_ref().and_then(|c| c.current()).unwrap_or(main);
-    let lenses = if app.is_recording() {
+    let lenses = if app.is_recording() || app.selftest.is_some() {
         Vec::new()
     } else {
         app.cam.as_ref().map(|c| c.lens_options(main)).unwrap_or_default()
@@ -599,8 +1024,14 @@ fn zoom_chips(app: &mut App, ui: &mut Ui, info: &camera::CamInfo, pr: Rect) {
     // (etiqueta, cámara, zoom dentro de esa cámara, factor equivalente)
     let mut chips: Vec<(String, Option<usize>, f32, f32)> = Vec::new();
     let cur_factor = lenses.iter().find(|l| l.0 == current).map(|l| l.1).unwrap_or(1.0);
-    for (idx, f) in &lenses {
-        if *f < 1.0 {
+    // La lente macro va aparte (su factor no es de zoom).
+    for (idx, f, kind) in &lenses {
+        if *kind == "Macro" {
+            chips.push(("🔬".into(), Some(*idx), 1.0, *f + 1000.0));
+        }
+    }
+    for (idx, f, kind) in &lenses {
+        if *f < 1.0 && *kind != "Macro" {
             chips.push((format!("{:.1}", f), Some(*idx), 1.0, *f));
         }
     }
@@ -615,28 +1046,34 @@ fn zoom_chips(app: &mut App, ui: &mut Ui, info: &camera::CamInfo, pr: Rect) {
             }
         }
     }
-    for (idx, f) in &lenses {
-        if *f > 1.0 {
+    for (idx, f, kind) in &lenses {
+        if *f > 1.0 && *kind != "Macro" {
             chips.push((format!("{:.0}", f), Some(*idx), 1.0, *f));
         }
     }
     if chips.len() < 2 {
         return;
     }
+    let on_macro = lenses.iter().any(|l| l.0 == current && l.2 == "Macro");
     let eff = cur_factor * app.zoom;
-    let best = chips
-        .iter()
-        .enumerate()
-        .min_by(|a, b| (a.1.3 - eff).abs().total_cmp(&(b.1.3 - eff).abs()))
-        .map(|(i, _)| i)
-        .unwrap_or(0);
+    let best = if on_macro {
+        chips.iter().position(|c| c.3 >= 1000.0).unwrap_or(0)
+    } else {
+        chips
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.3 < 1000.0)
+            .min_by(|a, b| (a.1.3 - eff).abs().total_cmp(&(b.1.3 - eff).abs()))
+            .map(|(i, _)| i)
+            .unwrap_or(0)
+    };
     let n = chips.len() as f32;
     let w = 44.0;
     let total = n * w + (n - 1.0) * 6.0;
     let y = app.layout.overlay_bottom - 26.0;
     let mut x = pr.center().x - total / 2.0 + w / 2.0;
     let _ = info;
-    for (i, (label, idx, z, _f)) in chips.iter().enumerate() {
+    for (i, (label, idx, z, f)) in chips.iter().enumerate() {
         let c = pos2(x, y);
         let active = i == best;
         let r = Rect::from_center_size(c, vec2(w, 34.0));
@@ -647,7 +1084,9 @@ fn zoom_chips(app: &mut App, ui: &mut Ui, info: &camera::CamInfo, pr: Rect) {
             if active { 19.0 } else { 16.0 },
             Color32::from_black_alpha(if active { 170 } else { 120 }),
         );
-        let text = if active && (eff - chips[i].3).abs() > 0.05 {
+        let text = if *f >= 1000.0 {
+            label.clone()
+        } else if active && (eff - f).abs() > 0.05 {
             format!("{eff:.1}×")
         } else if active {
             format!("{label}×")
@@ -669,47 +1108,68 @@ fn zoom_chips(app: &mut App, ui: &mut Ui, info: &camera::CamInfo, pr: Rect) {
     }
 }
 
+/// Escenas en una fila que se desliza con el dedo (son 9 y no caben todas).
 fn scene_row(app: &mut App, ui: &mut Ui, locked: bool) {
     let r = app.layout.scenes;
-    let n = Scene::ALL.len() as f32;
-    let cw = r.width() / n;
-    for (i, s) in Scene::ALL.iter().enumerate() {
-        let cell = Rect::from_min_size(pos2(r.min.x + cw * i as f32, r.min.y), vec2(cw, r.height()));
-        let selected = app.settings.scene == *s;
-        let resp =
-            ui.interact(cell, Id::new(("escena", i)), if locked { Sense::hover() } else { Sense::click() });
-        let p = ui.painter();
-        let col = if selected {
-            GOLD
-        } else if locked {
-            Color32::from_gray(100)
-        } else {
-            Color32::from_gray(225)
-        };
-        if selected {
-            p.rect_filled(
-                cell.shrink2(vec2(3.0, 2.0)),
-                14.0,
-                Color32::from_rgba_premultiplied(60, 45, 20, 170),
-            );
-        }
-        p.text(
-            cell.center() - vec2(0.0, 10.0),
-            Align2::CENTER_CENTER,
-            s.icon(),
-            FontId::proportional(21.0),
-            col,
-        );
-        p.text(
-            cell.center() + vec2(0.0, 16.0),
-            Align2::CENTER_CENTER,
-            s.label(),
-            FontId::proportional(12.0),
-            col,
-        );
-        if resp.clicked() && !selected {
-            app.actions.push(Action::SetScene(*s));
-        }
+    let cw = 70.0f32.max(r.width() / Scene::ALL.len() as f32);
+    let current = app.settings.scene;
+    let mut picked = None;
+    ui.scope_builder(UiBuilder::new().max_rect(r), |ui| {
+        egui::ScrollArea::horizontal()
+            .id_salt("escenas")
+            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+                ui.horizontal(|ui| {
+                    for (i, s) in Scene::ALL.iter().enumerate() {
+                        let (cell, resp) = ui.allocate_exact_size(
+                            vec2(cw, r.height()),
+                            if locked { Sense::hover() } else { Sense::click() },
+                        );
+                        let selected = current == *s;
+                        if selected && app.scene_scrolled != Some(current) {
+                            ui.scroll_to_rect(cell, Some(egui::Align::Center));
+                        }
+                        let p = ui.painter();
+                        let col = if selected {
+                            GOLD
+                        } else if locked {
+                            Color32::from_gray(100)
+                        } else {
+                            Color32::from_gray(225)
+                        };
+                        if selected {
+                            p.rect_filled(
+                                cell.shrink2(vec2(3.0, 2.0)),
+                                14.0,
+                                Color32::from_rgba_premultiplied(60, 45, 20, 170),
+                            );
+                        }
+                        p.text(
+                            cell.center() - vec2(0.0, 10.0),
+                            Align2::CENTER_CENTER,
+                            s.icon(),
+                            FontId::proportional(21.0),
+                            col,
+                        );
+                        p.text(
+                            cell.center() + vec2(0.0, 16.0),
+                            Align2::CENTER_CENTER,
+                            s.label(),
+                            FontId::proportional(12.0),
+                            col,
+                        );
+                        let _ = i;
+                        if resp.clicked() && !selected {
+                            picked = Some(*s);
+                        }
+                    }
+                });
+            });
+    });
+    app.scene_scrolled = Some(current);
+    if let Some(s) = picked {
+        app.actions.push(Action::SetScene(s));
     }
 }
 
@@ -745,6 +1205,21 @@ fn bottom_controls(app: &mut App, ui: &mut Ui, video: bool, recording: bool) {
     let rect = Rect::from_center_size(c, Vec2::splat(84.0));
     let resp = ui.interact(rect, Id::new("obturador"), Sense::click());
     let pressed = resp.is_pointer_button_down_on();
+    // Mantener presionado (fotos): ráfaga hasta soltar.
+    let mut suppress_click = false;
+    let hold_ok = !video && app.settings.hold_burst && !app.stack_photo() && app.selftest.is_none();
+    if pressed {
+        let since = *app.shutter_down.get_or_insert_with(Instant::now);
+        if hold_ok && !app.hold_requested && since.elapsed() > Duration::from_millis(450) {
+            app.hold_requested = true;
+            app.actions.push(Action::HoldBurst(true));
+        }
+        ui.ctx().request_repaint_after(Duration::from_millis(50));
+    } else if app.shutter_down.take().is_some() && app.hold_requested {
+        app.hold_requested = false;
+        suppress_click = true;
+        app.actions.push(Action::HoldBurst(false));
+    }
     let p = ui.painter();
     p.circle_stroke(c, 37.0, Stroke::new(4.0_f32, Color32::WHITE));
     match (video, recording) {
@@ -759,7 +1234,7 @@ fn bottom_controls(app: &mut App, ui: &mut Ui, video: bool, recording: bool) {
             let busy = app.busy_capturing();
             let fill = if busy { GOLD } else { Color32::WHITE };
             p.circle_filled(c, if pressed { 27.0 } else { 31.0 }, fill);
-            if app.settings.scene.uses_stacking() {
+            if app.stack_photo() || (app.settings.scene.can_focus_stack() && app.settings.focus_stack) {
                 p.text(
                     c,
                     Align2::CENTER_CENTER,
@@ -770,6 +1245,7 @@ fn bottom_controls(app: &mut App, ui: &mut Ui, video: bool, recording: bool) {
             }
             if let Shot::Capturing { remaining, .. } = app.shot
                 && remaining > 1
+                && app.hold.is_none()
             {
                 p.text(
                     c,
@@ -781,7 +1257,8 @@ fn bottom_controls(app: &mut App, ui: &mut Ui, video: bool, recording: bool) {
             }
         }
     }
-    if resp.clicked() {
+    let recent_hold = app.hold_ended.map(|t| t.elapsed() < Duration::from_millis(400)).unwrap_or(false);
+    if resp.clicked() && !suppress_click && !recent_hold && app.selftest.is_none() {
         app.actions.push(Action::Shutter);
     }
 
@@ -807,7 +1284,7 @@ fn bottom_controls(app: &mut App, ui: &mut Ui, video: bool, recording: bool) {
             p.rect_filled(r, 12.0, Color32::from_black_alpha(120));
             p.text(left, Align2::CENTER_CENTER, "🖼", FontId::proportional(22.0), Color32::WHITE);
         }
-        if resp.clicked() {
+        if resp.clicked() && app.selftest.is_none() {
             app.actions.push(Action::OpenGallery);
         }
     }
@@ -816,6 +1293,7 @@ fn bottom_controls(app: &mut App, ui: &mut Ui, video: bool, recording: bool) {
     let right = c + vec2(118.0, 0.0);
     let can_switch = !recording
         && !app.busy_capturing()
+        && app.selftest.is_none()
         && app
             .cam
             .as_ref()
@@ -826,118 +1304,182 @@ fn bottom_controls(app: &mut App, ui: &mut Ui, video: bool, recording: bool) {
     }
 }
 
-fn pro_panel(app: &mut App, ui: &mut Ui, info: &camera::CamInfo, pr: Rect) {
+/// Rectángulo del panel Pro (más alto en la pestaña "Más").
+fn pro_panel_rect(app: &App, pr: Rect) -> Rect {
     let bottom = app.layout.overlay_bottom - 50.0;
-    let rect = Rect::from_min_max(pos2(pr.min.x + 8.0, bottom - 98.0), pos2(pr.max.x - 8.0, bottom));
-    ui.painter().rect_filled(rect, 14.0, Color32::from_black_alpha(160));
+    let h = match app.pro.param {
+        ProParam::More => 196.0,
+        ProParam::Awb => 140.0,
+        _ => 104.0,
+    };
+    Rect::from_min_max(pos2(pr.min.x + 8.0, bottom - h), pos2(pr.max.x - 8.0, bottom))
+}
+
+fn auto_button(ui: &mut Ui, label: &str, active: bool) -> bool {
+    let text =
+        egui::RichText::new(label).size(14.0).color(if active { Color32::BLACK } else { Color32::WHITE });
+    let b = egui::Button::new(text)
+        .fill(if active { GOLD } else { Color32::from_white_alpha(30) })
+        .min_size(vec2(40.0, 30.0));
+    ui.add(b).clicked()
+}
+
+fn pro_panel(app: &mut App, ui: &mut Ui, info: &camera::CamInfo, rect: Rect) {
+    ui.painter().rect_filled(rect, 14.0, Color32::from_black_alpha(165));
     let live = app.live();
     let manual_ok = info.manual_sensor();
+    let video = app.settings.capture == Capture::Video;
     ui.scope_builder(UiBuilder::new().max_rect(rect.shrink(8.0)), |ui| {
-        ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
-        ui.horizontal(|ui| {
-            let tabs = [
-                (ProParam::Iso, "ISO"),
-                (ProParam::Shutter, "Vel."),
-                (ProParam::Focus, "Enfoque"),
-                (ProParam::Awb, "Balance"),
-                (ProParam::Ev, "EV"),
-            ];
-            for (p, label) in tabs {
-                let enabled = match p {
-                    ProParam::Iso | ProParam::Shutter => manual_ok,
-                    ProParam::Focus => info.can_manual_focus(),
-                    ProParam::Ev => app.pro.manual.is_none(),
-                    ProParam::Awb => true,
-                };
-                let sel = app.pro.param == p;
-                let r = ui.add_enabled(
-                    enabled,
-                    egui::Button::new(egui::RichText::new(label).size(14.0).color(if sel {
-                        GOLD
-                    } else {
-                        Color32::WHITE
-                    }))
-                    .min_size(vec2(10.0, 30.0)),
-                );
-                if r.clicked() {
-                    app.actions.push(Action::ProParam(p));
+        ui.spacing_mut().item_spacing = vec2(4.0, 6.0);
+        ui.spacing_mut().button_padding = vec2(7.0, 5.0);
+        egui::ScrollArea::horizontal().id_salt("pro_pestanas").show(ui, |ui| {
+            ui.horizontal(|ui| {
+                let tabs = [
+                    (ProParam::Iso, "ISO"),
+                    (ProParam::Shutter, "Vel."),
+                    (ProParam::Focus, "Enfoque"),
+                    (ProParam::Awb, "Balance"),
+                    (ProParam::Ev, "EV"),
+                    (ProParam::Profile, "Perfil"),
+                    (ProParam::More, "Más"),
+                ];
+                for (p, label) in tabs {
+                    let enabled = match p {
+                        ProParam::Iso | ProParam::Shutter => manual_ok,
+                        ProParam::Focus => info.can_manual_focus(),
+                        _ => true,
+                    };
+                    let sel = app.pro.param == p;
+                    let r = ui.add_enabled(
+                        enabled,
+                        egui::Button::new(egui::RichText::new(label).size(13.5).color(if sel {
+                            GOLD
+                        } else {
+                            Color32::WHITE
+                        }))
+                        .min_size(vec2(10.0, 30.0)),
+                    );
+                    if r.clicked() {
+                        app.actions.push(Action::ProParam(p));
+                    }
                 }
-            }
+            });
         });
-        ui.horizontal(|ui| {
-            ui.spacing_mut().slider_width = (rect.width() - 110.0).max(120.0);
-            match app.pro.param {
-                ProParam::Iso if manual_ok => {
-                    let (t, iso) = app
-                        .pro
-                        .manual
-                        .unwrap_or((live.exposure_ns.max(info.exposure.0), live.iso.max(info.iso.0)));
-                    let mut v = iso as f64;
+        ui.spacing_mut().slider_width = (rect.width() - 130.0).max(120.0);
+        match app.pro.param {
+            ProParam::Iso if manual_ok => {
+                ui.horizontal(|ui| {
+                    let mut v = app.pro.iso.unwrap_or(live.iso.max(info.iso.0)) as f64;
                     let r = ui.add(
                         egui::Slider::new(&mut v, info.iso.0 as f64..=info.iso.1 as f64)
                             .logarithmic(true)
                             .show_value(false),
                     );
                     if r.changed() {
-                        app.actions.push(Action::ProManual(Some((t, v.round() as i32))));
+                        app.actions.push(Action::ProIso(Some(v.round() as i32)));
                     }
                     ui.label(egui::RichText::new(format!("{}", v.round() as i32)).color(GOLD));
-                    if ui.button("A").clicked() {
-                        app.actions.push(Action::ProManual(None));
+                    if auto_button(ui, "A", app.pro.iso.is_none()) {
+                        app.actions.push(Action::ProIso(None));
                     }
-                }
-                ProParam::Shutter if manual_ok => {
-                    let (t, iso) = app
-                        .pro
-                        .manual
-                        .unwrap_or((live.exposure_ns.max(info.exposure.0), live.iso.max(info.iso.0)));
-                    let max_t = info.exposure.1.min(1_000_000_000);
-                    let mut v = t as f64;
+                });
+            }
+            ProParam::Shutter if manual_ok => {
+                ui.horizontal(|ui| {
+                    let max_t = if video {
+                        1_000_000_000 / app.record_fps(info).max(1) as i64
+                    } else {
+                        info.exposure.1.min(4_000_000_000)
+                    };
+                    let mut v =
+                        app.pro.shutter.unwrap_or(live.exposure_ns.max(info.exposure.0)).min(max_t) as f64;
                     let r = ui.add(
                         egui::Slider::new(&mut v, info.exposure.0 as f64..=max_t as f64)
                             .logarithmic(true)
                             .show_value(false),
                     );
                     if r.changed() {
-                        app.actions.push(Action::ProManual(Some((v as i64, iso))));
+                        app.actions.push(Action::ProShutter(Some(v as i64)));
                     }
                     ui.label(egui::RichText::new(fmt_exposure(v as i64)).color(GOLD));
-                    if ui.button("A").clicked() {
-                        app.actions.push(Action::ProManual(None));
+                    if auto_button(ui, "A", app.pro.shutter.is_none()) {
+                        app.actions.push(Action::ProShutter(None));
                     }
-                }
-                ProParam::Focus if info.can_manual_focus() => {
-                    let mut d = app.pro.focus.unwrap_or(live.focus_dist.clamp(0.0, info.min_focus));
+                });
+            }
+            ProParam::Focus if info.can_manual_focus() => {
+                ui.horizontal(|ui| {
+                    let mut d = app.mf.unwrap_or(live.focus_dist.clamp(0.0, info.min_focus));
+                    ui.label("∞");
                     let r = ui.add(egui::Slider::new(&mut d, 0.0..=info.min_focus).show_value(false));
                     if r.changed() {
-                        app.actions.push(Action::ProFocus(Some(d)));
+                        app.actions.push(Action::ManualFocus(Some(d)));
                     }
                     ui.label(egui::RichText::new(fmt_focus(d)).color(GOLD));
-                    if ui.button("A").clicked() {
-                        app.actions.push(Action::ProFocus(None));
+                    if auto_button(ui, "AF", app.mf.is_none()) {
+                        app.actions.push(Action::ManualFocus(None));
                     }
-                }
-                ProParam::Awb => {
+                });
+            }
+            ProParam::Awb => {
+                ui.horizontal_wrapped(|ui| {
+                    if ui.selectable_label(app.pro.wb == Wb::Auto, "Auto").clicked() {
+                        app.actions.push(Action::ProWb(Wb::Auto));
+                    }
                     let opts = [
-                        (val::AWB_MODE_AUTO, "Auto"),
-                        (val::AWB_MODE_DAYLIGHT, "☀"),
-                        (val::AWB_MODE_CLOUDY_DAYLIGHT, "☁"),
+                        (val::AWB_MODE_DAYLIGHT, "☀ Sol"),
+                        (val::AWB_MODE_CLOUDY_DAYLIGHT, "☁ Nublado"),
                         (val::AWB_MODE_SHADE, "Sombra"),
                         (val::AWB_MODE_INCANDESCENT, "Foco"),
                         (val::AWB_MODE_FLUORESCENT, "Lámpara"),
                     ];
                     for (m, label) in opts {
-                        if m != val::AWB_MODE_AUTO && !info.awb_modes.contains(&m) {
-                            continue;
-                        }
-                        if ui.selectable_label(app.pro.awb == m, label).clicked() {
-                            app.actions.push(Action::ProAwb(m));
+                        if info.awb_modes.contains(&m)
+                            && ui.selectable_label(app.pro.wb == Wb::Preset(m), label).clicked()
+                        {
+                            app.actions.push(Action::ProWb(Wb::Preset(m)));
                         }
                     }
-                }
-                _ => {
+                });
+                ui.horizontal(|ui| {
+                    let mut k = match app.pro.wb {
+                        Wb::Kelvin(k) => k as f32,
+                        _ => 5500.0,
+                    };
+                    ui.spacing_mut().slider_width = (rect.width() - 150.0).max(100.0);
+                    let r =
+                        ui.add(egui::Slider::new(&mut k, 2000.0..=10000.0).step_by(100.0).show_value(false));
+                    if r.changed() {
+                        app.actions.push(Action::ProWb(Wb::Kelvin(k as u32)));
+                    }
+                    let exact = info.manual_color();
+                    ui.label(
+                        egui::RichText::new(format!("{} K{}", k as u32, if exact { "" } else { " ≈" }))
+                            .color(if matches!(app.pro.wb, Wb::Kelvin(_)) { GOLD } else { Color32::WHITE }),
+                    );
+                });
+            }
+            ProParam::Profile => {
+                ui.horizontal(|ui| {
+                    for p in [Profile::Normal, Profile::Vivid, Profile::Flat] {
+                        if ui.selectable_label(app.settings.profile == p, p.label()).clicked() {
+                            app.actions.push(Action::SetProfile(p));
+                        }
+                    }
+                });
+                let note = if info.tonemap_curve {
+                    "Vivo: más contraste y color. Plano: para editar después."
+                } else {
+                    "Tu cámara no deja cambiar la curva: el perfil no tendrá efecto."
+                };
+                ui.label(egui::RichText::new(note).size(12.0).color(Color32::from_gray(190)));
+            }
+            ProParam::More => pro_more(app, ui, info),
+            _ => {
+                ui.horizontal(|ui| {
                     let (lo, hi) = info.ae_comp;
-                    if hi > lo && app.pro.manual.is_none() {
+                    let both_fixed = app.pro.iso.is_some() && app.pro.shutter.is_some();
+                    if hi > lo && !both_fixed {
                         let mut e = app.ev;
                         let r = ui.add(egui::Slider::new(&mut e, lo..=hi).show_value(false));
                         if r.changed() {
@@ -945,19 +1487,69 @@ fn pro_panel(app: &mut App, ui: &mut Ui, info: &camera::CamInfo, pr: Rect) {
                         }
                         ui.label(egui::RichText::new(fmt_ev(app.ev, info.ae_step)).color(GOLD));
                     } else {
-                        ui.label("Con ISO o velocidad manual, la exposición ya es manual.");
+                        ui.label("Con ISO y velocidad fijos, la exposición ya es manual.");
                     }
-                }
+                });
             }
-        });
-        if !manual_ok {
+        }
+        if !manual_ok && matches!(app.pro.param, ProParam::Iso | ProParam::Shutter) {
             ui.label(
                 egui::RichText::new("Esta cámara no permite ISO ni velocidad manual.")
                     .size(12.0)
                     .color(Color32::from_gray(180)),
             );
+        } else if app.pro.iso.is_some() != app.pro.shutter.is_some()
+            && matches!(app.pro.param, ProParam::Iso | ProParam::Shutter)
+        {
+            ui.label(
+                egui::RichText::new(
+                    "El otro valor se ajusta solo para que la foto no salga ni oscura ni quemada.",
+                )
+                .size(12.0)
+                .color(Color32::from_gray(190)),
+            );
         }
     });
+}
+
+/// Pestaña "Más" del modo Pro: RAW, horquillado, intervalómetro y ráfaga.
+fn pro_more(app: &mut App, ui: &mut Ui, info: &camera::CamInfo) {
+    let mut changed = false;
+    ui.horizontal_wrapped(|ui| {
+        let raw_ok = info.raw_size().is_some();
+        ui.add_enabled_ui(raw_ok, |ui| {
+            changed |= ui
+                .checkbox(&mut app.settings.raw, if raw_ok { "RAW (DNG)" } else { "RAW (no disponible)" })
+                .changed();
+        });
+        changed |= ui.checkbox(&mut app.settings.hold_burst, "Ráfaga al mantener").changed();
+    });
+    ui.horizontal(|ui| {
+        ui.label("Horquillado");
+        for (v, label) in [(0u8, "No"), (3, "3"), (5, "5")] {
+            changed |= ui.selectable_value(&mut app.settings.bracket, v, label).changed();
+        }
+    });
+    ui.horizontal_wrapped(|ui| {
+        ui.label("⏲ Cada");
+        for t in Settings::INTERVALS {
+            let label = if t >= 60 { format!("{}m", t / 60) } else { format!("{t}s") };
+            changed |= ui.selectable_value(&mut app.settings.interval_s, t, label).changed();
+        }
+    });
+    ui.horizontal(|ui| {
+        ui.spacing_mut().slider_width = 120.0;
+        changed |=
+            ui.add(egui::Slider::new(&mut app.settings.interval_count, 2..=500).text("fotos")).changed();
+        let running = app.interval.is_some();
+        if ui.button(egui::RichText::new(if running { "■ Parar" } else { "▶ Iniciar" }).color(GOLD)).clicked()
+        {
+            app.actions.push(if running { Action::StopInterval } else { Action::StartInterval });
+        }
+    });
+    if changed {
+        app.actions.push(Action::SettingsChanged);
+    }
 }
 
 fn status_overlay(app: &mut App, ui: &mut Ui) {
@@ -1027,6 +1619,7 @@ fn settings_screen(app: &mut App, ctx: &egui::Context) {
             updates_section(app, ui);
 
             section(ui, "FOTO");
+            let app_raw_ok = app.info().map(|i| i.raw_size().is_some()).unwrap_or(false);
             let s = &mut app.settings;
             ui.checkbox(&mut s.volume_shutter, "Botones de volumen para tomar foto o grabar");
             ui.checkbox(&mut s.shutter_sound, "Sonido al disparar");
@@ -1043,6 +1636,48 @@ fn settings_screen(app: &mut App, ctx: &egui::Context) {
             ui.horizontal(|ui| {
                 ui.label("Fotos por ráfaga (Insectos)");
                 ui.add(egui::Slider::new(&mut s.burst_count, 1..=20));
+            });
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Proporción");
+                ui.selectable_value(&mut s.photo_aspect, Aspect::R4x3, "4:3");
+                ui.selectable_value(&mut s.photo_aspect, Aspect::R16x9, "16:9");
+            });
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Perfil de color");
+                for p in [Profile::Normal, Profile::Vivid, Profile::Flat] {
+                    ui.selectable_value(&mut s.profile, p, p.label());
+                }
+            });
+            ui.checkbox(&mut s.hdr_auto, "HDR en Auto (junta 5 tomas: cielo sin quemar y sombras claras)");
+            ui.checkbox(&mut s.focus_stack, "Apilar enfoque en Macro y Plantas (todo nítido de cerca)");
+            ui.checkbox(&mut s.hold_burst, "Mantener el obturador = ráfaga hasta soltar");
+            let raw_ok = app_raw_ok;
+            ui.add_enabled_ui(raw_ok, |ui| {
+                ui.checkbox(
+                    &mut s.raw,
+                    if raw_ok {
+                        "Guardar también RAW (DNG) en Auto, Insectos y Pro"
+                    } else {
+                        "RAW (DNG): tu cámara no lo ofrece a otras apps"
+                    },
+                );
+            });
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Horquillado en Pro");
+                ui.selectable_value(&mut s.bracket, 0, "No");
+                ui.selectable_value(&mut s.bracket, 3, "3 fotos");
+                ui.selectable_value(&mut s.bracket, 5, "5 fotos");
+            });
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Intervalómetro: cada");
+                for t in Settings::INTERVALS {
+                    let label = if t >= 60 { format!("{} min", t / 60) } else { format!("{t} s") };
+                    ui.selectable_value(&mut s.interval_s, t, label);
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.label("Fotos del intervalómetro");
+                ui.add(egui::Slider::new(&mut s.interval_count, 2..=500));
             });
 
             section(ui, "VIDEO");
@@ -1074,6 +1709,12 @@ fn settings_screen(app: &mut App, ctx: &egui::Context) {
                     ui.selectable_value(&mut s.video_fps, 60, "60");
                 });
             });
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Calidad");
+                ui.selectable_value(&mut s.video_quality, 0, "Normal");
+                ui.selectable_value(&mut s.video_quality, 1, "Alta");
+                ui.selectable_value(&mut s.video_quality, 2, "Máxima");
+            });
             ui.checkbox(&mut s.hevc, "HEVC (H.265): videos más ligeros");
             ui.checkbox(&mut s.stabilization, "Estabilización de video");
             ui.checkbox(&mut s.audio, "Grabar sonido");
@@ -1092,12 +1733,32 @@ fn settings_screen(app: &mut App, ctx: &egui::Context) {
 
             section(ui, "AYUDAS EN PANTALLA");
             let s = &mut app.settings;
-            ui.checkbox(&mut s.grid, "Cuadrícula (regla de tercios)");
+            ui.checkbox(&mut s.grid, "Cuadrícula");
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Tipo");
+                ui.selectable_value(&mut s.grid_style, 1, "Tercios");
+                ui.selectable_value(&mut s.grid_style, 2, "4×4");
+                ui.selectable_value(&mut s.grid_style, 3, "Áurea");
+            });
             ui.checkbox(&mut s.level, "Nivel del horizonte");
             ui.checkbox(&mut s.histogram, "Histograma");
             ui.checkbox(&mut s.zebra, "Cebra en zonas quemadas");
-            ui.checkbox(&mut s.peaking, "Contorno de enfoque siempre (en Insectos ya va activado)");
+            ui.checkbox(&mut s.peaking_closeup, "Contorno de enfoque en Insectos, Macro y Plantas");
+            ui.checkbox(&mut s.peaking, "Contorno de enfoque en todas las escenas");
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Color del contorno");
+                for (i, name) in ["Rojo", "Amarillo", "Verde", "Azul", "Blanco"].iter().enumerate() {
+                    ui.selectable_value(&mut s.peaking_color, i as u8, *name);
+                }
+            });
+            notes_small(ui, "El contorno marca con color los bordes que están nítidos: sirve para saber qué quedó enfocado. No sale en la foto.");
             ui.checkbox(&mut s.suggestions, "Sugerir escena (luna, atardecer, noche, insectos)");
+
+            section(ui, "DIAGNÓSTICO");
+            if ui.button(egui::RichText::new("🩺 Diagnóstico y autoprueba").color(GOLD)).clicked() {
+                app.actions.push(Action::OpenDiagnostics);
+            }
+            notes_small(ui, "Prueba sola cada escena en foto y video, y muestra el registro de errores.");
 
             section(ui, "ACERCA DE");
             ui.label(format!(
@@ -1124,7 +1785,12 @@ fn settings_screen(app: &mut App, ctx: &egui::Context) {
                 ));
             }
             if let Some(c) = &app.cam {
-                ui.label(format!("Cámaras disponibles para apps: {}", c.cams.len()));
+                let hidden = c.cams.iter().filter(|i| i.hidden).count();
+                ui.label(format!(
+                    "Cámaras que se pueden usar: {}{}",
+                    c.cams.len(),
+                    if hidden > 0 { format!(" ({hidden} escondidas por el sistema, encontradas)") } else { String::new() }
+                ));
             }
             ui.add_space(40.0);
         });
@@ -1226,5 +1892,157 @@ fn notes(ui: &mut Ui, text: &str) {
                 ui.label(line.trim_start_matches(['#', ' ']));
             }
         },
+    );
+}
+
+fn notes_small(ui: &mut Ui, text: &str) {
+    ui.label(egui::RichText::new(text).size(13.0).color(Color32::from_gray(170)));
+}
+
+// ====================================================================== Diagnóstico
+
+fn diagnostics_screen(app: &mut App, ctx: &egui::Context) {
+    egui::CentralPanel::default().show(ctx, |ui| {
+        let safe = app.layout.safe;
+        ui.add_space((safe.min.y - ui.min_rect().min.y).max(0.0) + 6.0);
+        ui.horizontal(|ui| {
+            if ui.button("← Volver").clicked() {
+                app.actions.push(Action::CloseSettings);
+            }
+            ui.heading("Diagnóstico");
+        });
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            ui.set_max_width(safe.width() - 24.0);
+            section(ui, "AUTOPRUEBA");
+            notes_small(
+                ui,
+                "Toma una foto y graba un video corto con cada escena (unos 2 minutos). Deja el celular quieto apuntando a algo con luz.",
+            );
+            let mut cleanup = app.settings.test_cleanup;
+            if ui.checkbox(&mut cleanup, "Borrar las fotos y videos de prueba al terminar").changed() {
+                app.settings.test_cleanup = cleanup;
+                app.actions.push(Action::SettingsChanged);
+            }
+            let can = app.selftest.is_none() && !app.is_recording() && !app.busy_capturing();
+            if ui.add_enabled(can, egui::Button::new(egui::RichText::new("▶ Iniciar autoprueba").color(GOLD))).clicked() {
+                app.actions.push(Action::StartSelfTest);
+            }
+            if !app.last_test.is_empty() {
+                let ok = app.last_test.iter().filter(|c| matches!(c.state, TestState::Ok(_))).count();
+                ui.label(egui::RichText::new(format!("Última prueba: {ok} de {} bien", app.last_test.len())).strong());
+                for c in &app.last_test {
+                    let (icon, color, detail) = match &c.state {
+                        TestState::Ok(m) => ("✔", FOCUS_OK, m.as_str()),
+                        TestState::Failed(m) => ("✖", FOCUS_BAD, m.as_str()),
+                        TestState::Pending => ("·", Color32::from_gray(140), "no se probó"),
+                        TestState::Running => ("…", Color32::from_gray(200), "interrumpida"),
+                    };
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(egui::RichText::new(icon).color(color));
+                        ui.label(&c.label);
+                        ui.label(egui::RichText::new(detail).size(13.0).color(Color32::from_gray(170)));
+                    });
+                }
+            }
+
+            section(ui, "CÁMARA ACTUAL");
+            if let Some(i) = app.info().cloned() {
+                let live = app.live();
+                ui.label(format!(
+                    "Enfoque: {} · distancia {} · lente {}",
+                    af_state_name(live.af_state),
+                    fmt_focus(live.focus_dist),
+                    if live.lens_moving { "moviéndose" } else { "quieta" }
+                ));
+                ui.label(format!(
+                    "Exposición: ISO {} · {} · estado AE {}",
+                    live.iso,
+                    fmt_exposure(live.exposure_ns),
+                    live.ae_state
+                ));
+                let peaking = if app.peaking_on() { "encendido" } else { "apagado" };
+                ui.label(format!("Contorno de enfoque: {peaking}"));
+                cam_details(ui, &i);
+            } else {
+                ui.label("Sin cámara abierta.");
+            }
+
+            section(ui, "TODAS LAS CÁMARAS");
+            if let Some(c) = app.cam.as_ref() {
+                let main_fov = app.main_index().and_then(|m| c.cams.get(m)).map(|i| i.fov()).unwrap_or(1.0);
+                for (n, i) in c.cams.iter().enumerate() {
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "#{n} · id {} · {}{}",
+                            i.id.to_string_lossy(),
+                            i.lens_kind(main_fov),
+                            if i.hidden { " · escondida" } else { "" }
+                        ))
+                        .strong(),
+                    );
+                    cam_details(ui, i);
+                }
+                ui.label(format!("Lista del sistema: {}", c.listed.join(", ")));
+                if !c.skipped.is_empty() {
+                    ui.label(format!("Descartadas: {}", c.skipped.join(", ")));
+                }
+            }
+
+            section(ui, "REGISTRO");
+            ui.horizontal(|ui| {
+                if ui.button("Borrar registro").clicked() {
+                    app.actions.push(Action::ClearLog);
+                }
+                ui.label(format!("Lente {}", version::CURRENT));
+            });
+            let lines = crate::logbuf::lines();
+            for l in lines.iter().rev().take(150) {
+                let color = if l.contains(" ERROR ") {
+                    FOCUS_BAD
+                } else if l.contains(" AVISO ") {
+                    GOLD
+                } else {
+                    Color32::from_gray(190)
+                };
+                ui.label(egui::RichText::new(l).monospace().size(11.0).color(color));
+            }
+            ui.add_space(40.0);
+        });
+    });
+}
+
+fn cam_details(ui: &mut Ui, i: &camera::CamInfo) {
+    let nivel = match i.hw_level {
+        0 => "limitado",
+        1 => "completo",
+        2 => "básico",
+        3 => "nivel 3",
+        _ => "externo",
+    };
+    let afm: Vec<String> = i.af_modes.iter().map(|m| m.to_string()).collect();
+    if !i.physical_ids.is_empty() {
+        ui.label(
+            egui::RichText::new(format!("lentes físicas: {}", i.physical_ids.join(", ")))
+                .size(12.5)
+                .color(Color32::from_gray(185)),
+        );
+    }
+    ui.label(
+        egui::RichText::new(format!(
+            "soporte {nivel} · manual {} · color manual {} · RAW {} · AF [{}] · enfoca a {} · zoom {:.1}–{:.1}× · ISO {}–{} · {}–{}",
+            if i.manual_sensor() { "sí" } else { "no" },
+            if i.manual_color() { "sí" } else { "no" },
+            i.raw_size().map(|r| format!("{}×{}", r.0, r.1)).unwrap_or_else(|| "no".into()),
+            afm.join(","),
+            if i.min_focus > 0.0 { fmt_focus(i.min_focus) } else { "fijo".into() },
+            i.zoom.0,
+            i.zoom.1,
+            i.iso.0,
+            i.iso.1,
+            fmt_exposure(i.exposure.0),
+            fmt_exposure(i.exposure.1),
+        ))
+        .size(12.5)
+        .color(Color32::from_gray(185)),
     );
 }

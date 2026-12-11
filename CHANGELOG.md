@@ -2,6 +2,19 @@
 
 Cada versión nueva va arriba. La app muestra estas notas en Ajustes ▸ Actualizaciones.
 
+## 1.1.0
+- Enfoque arreglado en todas las escenas: antes de cada foto la cámara enfoca y espera a que confirme (ya no dispara desenfocado).
+- Tocar para enfocar hace un barrido nuevo en ese punto; el cuadro se pone verde al enfocar y rojo si no pudo (con aviso de "aléjate un poco" de cerca).
+- Enfoque manual con barra ⌖ en cualquier escena, con lupa ×3 y contorno mientras lo mueves.
+- El contorno de enfoque (las líneas rojas) se queda en Insectos, Macro y Plantas, ahora con explicación, botón ◎ para apagarlo y elección de color.
+- Nuevas escenas: 🔬 Macro (usa la lente macro si el celular la deja), 🌿 Plantas (verdes vivos y textura) y 🐟 Acuático (recupera el rojo bajo el agua, también en video).
+- Apilar enfoque en Macro y Plantas: 8 tomas de cerca a lejos en una foto toda nítida.
+- Pro completo: ISO y velocidad con prioridad (el otro se ajusta solo), balance en grados Kelvin, perfiles Normal/Vivo/Plano, RAW (DNG), horquillado de 3 o 5 fotos e intervalómetro.
+- HDR en Auto, foto 16:9, ráfaga manteniendo el obturador, cuadrícula de tercios/4×4/áurea.
+- Video con calidad Alta y Máxima y medidor del micrófono.
+- Busca también las lentes que el sistema esconde (gran angular o macro) y vuelve a la principal si no dejan usarlas.
+- Nueva pantalla Ajustes ▸ Diagnóstico: autoprueba de todas las escenas en foto y video, lista de cámaras y registro de errores.
+
 ## 1.0.0
 - Primera versión: cámara nativa en Rust para Android.
 - Escenas para foto y video: Auto, Insectos, Luna, Atardecer, Anochecer y Pro.

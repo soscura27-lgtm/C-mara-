@@ -1,5 +1,6 @@
 //! Ajustes que se guardan entre sesiones (JSON en el almacenamiento interno de la app).
 
+use crate::color::Profile;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
@@ -17,23 +18,38 @@ pub enum Scene {
     #[default]
     Auto,
     Insects,
+    Macro,
+    Plants,
     Moon,
     Sunset,
     Night,
+    Underwater,
     Pro,
 }
 
 impl Scene {
-    pub const ALL: [Scene; 6] =
-        [Scene::Auto, Scene::Insects, Scene::Moon, Scene::Sunset, Scene::Night, Scene::Pro];
+    pub const ALL: [Scene; 9] = [
+        Scene::Auto,
+        Scene::Insects,
+        Scene::Macro,
+        Scene::Plants,
+        Scene::Moon,
+        Scene::Sunset,
+        Scene::Night,
+        Scene::Underwater,
+        Scene::Pro,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
             Scene::Auto => "Auto",
             Scene::Insects => "Insectos",
+            Scene::Macro => "Macro",
+            Scene::Plants => "Plantas",
             Scene::Moon => "Luna",
             Scene::Sunset => "Atardecer",
             Scene::Night => "Anochecer",
+            Scene::Underwater => "Acuático",
             Scene::Pro => "Pro",
         }
     }
@@ -42,25 +58,49 @@ impl Scene {
         match self {
             Scene::Auto => "☀",
             Scene::Insects => "🐞",
+            Scene::Macro => "🔬",
+            Scene::Plants => "🌿",
             Scene::Moon => "🌙",
             Scene::Sunset => "🌅",
             Scene::Night => "🌃",
+            Scene::Underwater => "🐟",
             Scene::Pro => "🎯",
         }
     }
 
     /// Las escenas de foto que se procesan apilando varias tomas.
     pub fn uses_stacking(self) -> bool {
-        matches!(self, Scene::Moon | Scene::Sunset | Scene::Night)
+        matches!(
+            self,
+            Scene::Moon | Scene::Sunset | Scene::Night | Scene::Macro | Scene::Plants | Scene::Underwater
+        )
+    }
+
+    /// Escenas de cerca, donde el enfoque es lo más importante.
+    pub fn close_up(self) -> bool {
+        matches!(self, Scene::Insects | Scene::Macro | Scene::Plants)
+    }
+
+    /// Escenas que pueden apilar el enfoque (varias tomas a distintas distancias).
+    pub fn can_focus_stack(self) -> bool {
+        matches!(self, Scene::Macro | Scene::Plants)
     }
 
     pub fn hint(self, capture: Capture) -> &'static str {
         match (self, capture) {
             (Scene::Auto, _) => "",
             (Scene::Insects, Capture::Photo) => {
-                "Acércate despacio. Toca el insecto para enfocarlo; el contorno rojo marca lo que está nítido."
+                "Acércate despacio y toca el insecto para enfocar. El contorno de color marca lo nítido (◎ lo apaga)."
             }
-            (Scene::Insects, Capture::Video) => "Enfoque cercano y contorno de nitidez activados.",
+            (Scene::Insects, Capture::Video) => "Enfoque cercano y contorno de nitidez.",
+            (Scene::Macro, Capture::Photo) => {
+                "Muy de cerca: toca para enfocar o mueve la barra ⌖. \"Apilar enfoque\" junta varias distancias en una foto nítida."
+            }
+            (Scene::Macro, Capture::Video) => "Enfoque cercano con contorno de nitidez.",
+            (Scene::Plants, Capture::Photo) => {
+                "Verdes más vivos y textura en las hojas. Para flores, prueba \"Apilar enfoque\"."
+            }
+            (Scene::Plants, Capture::Video) => "Colores de plantas más vivos.",
             (Scene::Moon, Capture::Photo) => {
                 "Apunta a la luna: la exposición se ajusta sola. Usa el temporizador o apoya el celular."
             }
@@ -75,7 +115,13 @@ impl Scene {
             (Scene::Night, Capture::Video) => {
                 "Más luz y menos ruido; el video puede verse un poco más lento."
             }
-            (Scene::Pro, _) => "Controla ISO, velocidad, enfoque y balance de blancos.",
+            (Scene::Underwater, Capture::Photo) => {
+                "Recupera el rojo y quita lo azul. Bajo el agua la pantalla no responde: dispara con los botones de volumen (usa funda sumergible)."
+            }
+            (Scene::Underwater, Capture::Video) => {
+                "Corrige el color azul del agua. Graba con los botones de volumen (usa funda sumergible)."
+            }
+            (Scene::Pro, _) => "ISO, velocidad, enfoque, balance (también en Kelvin), perfil, RAW y más.",
         }
     }
 }
@@ -115,6 +161,28 @@ pub enum PhotoRes {
     Standard,
     /// La mayor que ofrezca la cámara (hasta 50 MP).
     Max,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize, Default)]
+pub enum Aspect {
+    #[default]
+    R4x3,
+    R16x9,
+}
+
+impl Aspect {
+    pub fn ratio(self) -> f32 {
+        match self {
+            Aspect::R4x3 => 4.0 / 3.0,
+            Aspect::R16x9 => 16.0 / 9.0,
+        }
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            Aspect::R4x3 => "4:3",
+            Aspect::R16x9 => "16:9",
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize, Default)]
@@ -190,6 +258,28 @@ pub struct Settings {
     pub auto_update: bool,
     pub last_update_check: u64,
     pub seen_welcome: bool,
+    /// Contorno de enfoque en escenas de cerca y al enfocar a mano.
+    pub peaking_closeup: bool,
+    /// 0 rojo, 1 amarillo, 2 verde, 3 azul, 4 blanco.
+    pub peaking_color: u8,
+    /// 1 tercios, 2 proporción áurea, 3 cuadros 4x4.
+    pub grid_style: u8,
+    pub photo_aspect: Aspect,
+    pub hdr_auto: bool,
+    pub focus_stack: bool,
+    pub raw: bool,
+    /// 0 apagado, 3 o 5 fotos.
+    pub bracket: u8,
+    /// Intervalómetro: segundos entre fotos (0 apagado) y cuántas fotos (0 sin límite).
+    pub interval_s: u16,
+    pub interval_count: u16,
+    pub profile: Profile,
+    /// 0 normal, 1 alta, 2 máxima.
+    pub video_quality: u8,
+    /// Mantener el obturador = ráfaga continua.
+    pub hold_burst: bool,
+    /// Borrar las fotos y videos que hace la autoprueba.
+    pub test_cleanup: bool,
 }
 
 impl Default for Settings {
@@ -222,12 +312,38 @@ impl Default for Settings {
             auto_update: true,
             last_update_check: 0,
             seen_welcome: false,
+            peaking_closeup: true,
+            peaking_color: 0,
+            grid_style: 1,
+            photo_aspect: Aspect::R4x3,
+            hdr_auto: false,
+            focus_stack: false,
+            raw: false,
+            bracket: 0,
+            interval_s: 5,
+            interval_count: 20,
+            profile: Profile::Normal,
+            video_quality: 0,
+            hold_burst: true,
+            test_cleanup: true,
         }
     }
 }
 
 impl Settings {
     pub const TIMELAPSE_FACTORS: [u16; 5] = [5, 10, 30, 60, 120];
+    pub const INTERVALS: [u16; 6] = [2, 5, 10, 30, 60, 300];
+
+    /// Color del contorno de enfoque (RGB 0..1).
+    pub fn peaking_rgb(&self) -> [f32; 3] {
+        match self.peaking_color {
+            1 => [1.0, 0.86, 0.1],
+            2 => [0.2, 1.0, 0.35],
+            3 => [0.25, 0.6, 1.0],
+            4 => [1.0, 1.0, 1.0],
+            _ => [1.0, 0.18, 0.15],
+        }
+    }
 
     pub fn load(path: &Path) -> Settings {
         match std::fs::read_to_string(path) {
@@ -257,6 +373,18 @@ impl Settings {
         if !Self::TIMELAPSE_FACTORS.contains(&self.timelapse_factor) {
             self.timelapse_factor = 10;
         }
+        self.peaking_color = self.peaking_color.min(4);
+        if !(1..=3).contains(&self.grid_style) {
+            self.grid_style = 1;
+        }
+        if ![0u8, 3, 5].contains(&self.bracket) {
+            self.bracket = 0;
+        }
+        if !Self::INTERVALS.contains(&self.interval_s) {
+            self.interval_s = 5;
+        }
+        self.interval_count = self.interval_count.clamp(2, 999);
+        self.video_quality = self.video_quality.min(2);
         self
     }
 }
@@ -270,9 +398,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("lente-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("ajustes.json");
-        let mut s = Settings::default();
-        s.scene = Scene::Moon;
-        s.timelapse_factor = 30;
+        let s = Settings { scene: Scene::Moon, timelapse_factor: 30, ..Default::default() };
         s.save(&path).unwrap();
         let l = Settings::load(&path);
         assert_eq!(l.scene, Scene::Moon);

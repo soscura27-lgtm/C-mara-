@@ -20,6 +20,14 @@ pub enum Recipe {
     Sunset,
     Moon,
     Plain,
+    /// Auto con HDR: protege luces y rescata sombras.
+    Hdr,
+    /// Objetos de cerca: detalle y textura.
+    Macro,
+    /// Plantas: verdes y amarillos más vivos, textura de hojas.
+    Plants,
+    /// Bajo el agua: recupera el rojo y quita la neblina azul.
+    Underwater,
 }
 
 impl Recipe {
@@ -28,7 +36,20 @@ impl Recipe {
             Recipe::Night => (1, 0.45),
             Recipe::Sunset => (1, 0.30),
             Recipe::Moon => (2, 1.10),
-            Recipe::Plain => (1, 0.25),
+            Recipe::Plain | Recipe::Hdr => (1, 0.25),
+            Recipe::Macro => (1, 0.55),
+            Recipe::Plants => (1, 0.45),
+            Recipe::Underwater => (1, 0.35),
+        }
+    }
+    /// Contraste local ("claridad"): radio grande y poca cantidad.
+    fn clarity(self) -> Option<(usize, f32)> {
+        match self {
+            Recipe::Plants => Some((10, 0.22)),
+            Recipe::Macro => Some((8, 0.14)),
+            Recipe::Underwater => Some((12, 0.25)),
+            Recipe::Hdr => Some((14, 0.10)),
+            _ => None,
         }
     }
     fn saturation(self) -> f32 {
@@ -37,38 +58,44 @@ impl Recipe {
             Recipe::Sunset => 1.15,
             Recipe::Moon => 0.85,
             Recipe::Plain => 1.0,
+            Recipe::Hdr => 1.05,
+            Recipe::Macro => 1.06,
+            Recipe::Plants => 1.08,
+            Recipe::Underwater => 1.12,
         }
     }
     fn chroma_denoise(self) -> usize {
         match self {
-            Recipe::Night => 2,
-            Recipe::Sunset => 1,
-            Recipe::Moon => 2,
-            Recipe::Plain => 1,
+            Recipe::Night | Recipe::Moon => 2,
+            _ => 1,
         }
     }
     /// Curva de tonos en espacio 0..1 (ya con gamma).
     pub fn curve(self, x: f32) -> f32 {
         let x = x.clamp(0.0, 1.0);
+        let lift = |x: f32, k: f32| x * (1.0 + k) / (1.0 + k * x);
+        let s_curve = |x: f32, a: f32| {
+            let s = x * x * (3.0 - 2.0 * x);
+            x + (s - x) * a
+        };
         match self {
             Recipe::Night => {
                 let b = 0.012;
                 let x = ((x - b) / (1.0 - b)).max(0.0);
-                let k = 1.3;
-                x * (1.0 + k) / (1.0 + k * x)
+                lift(x, 1.3)
             }
-            Recipe::Sunset => {
-                let k = 0.9;
-                x * (1.0 + k) / (1.0 + k * x)
-            }
+            Recipe::Sunset => lift(x, 0.9),
             Recipe::Moon => {
                 let b = 0.035;
                 let x = ((x - b) / (1.0 - b)).clamp(0.0, 1.0);
                 // Un poco de contraste en los medios para marcar los cráteres.
-                let s = x * x * (3.0 - 2.0 * x);
-                x + (s - x) * 0.35
+                s_curve(x, 0.35)
             }
             Recipe::Plain => x,
+            Recipe::Hdr => lift(x, 0.6),
+            Recipe::Macro => s_curve(x, 0.15),
+            Recipe::Plants => s_curve(lift(x, 0.35), 0.15),
+            Recipe::Underwater => s_curve(x, 0.10),
         }
     }
 }
@@ -317,12 +344,72 @@ fn estimate_noise(y: &[u8], w: usize, h: usize) -> f32 {
     (*m as f32 / 3.016).clamp(0.8, 25.0)
 }
 
-struct Accum {
+/// Busca cuánto se movió cada toma respecto a la referencia (por niveles: 1/16, 1/4 y completo).
+pub struct Aligner {
     w: usize,
     h: usize,
     ref_y: Vec<u8>,
-    ref_l1: Level,
-    ref_l2: Level,
+    l1: Level,
+    l2: Level,
+}
+
+impl Aligner {
+    pub fn new(ref_y: Vec<u8>, w: usize, h: usize) -> Aligner {
+        let l1 = downscale4_u8(&ref_y, w, h);
+        let l2 = downscale4_u16(&l1);
+        Aligner { w, h, ref_y, l1, l2 }
+    }
+
+    /// Desplazamiento (dx, dy) tal que `f(x + dx, y + dy)` corresponde a `ref(x, y)`.
+    pub fn align(&self, f: &Yuv) -> (i32, i32) {
+        if f.w != self.w || f.h != self.h {
+            return (0, 0);
+        }
+        let l1 = downscale4_u8(&f.y, f.w, f.h);
+        let l2 = downscale4_u16(&l1);
+        // Nivel 1/16: hasta ±8 (±128 px reales). Se guardan los 4 mejores mínimos locales, porque
+        // con patrones repetidos (rejas, ventanas, azulejos) el mejor a esta escala puede ser falso.
+        let r2 = 8.min((self.l2.w.min(self.l2.h) / 4) as i32).max(1);
+        let costs = shift_costs(&self.l2.data, &l2.data, l2.w, l2.h, (0, 0), r2, 1, 1, 0.01);
+        let side = (2 * r2 + 1) as usize;
+        let at = |dx: i32, dy: i32| -> f64 {
+            if dx.abs() > r2 || dy.abs() > r2 {
+                return f64::MAX;
+            }
+            costs[((dy + r2) as usize) * side + (dx + r2) as usize].1
+        };
+        let mut minima: Vec<((i32, i32), f64)> = costs
+            .iter()
+            .copied()
+            .filter(|&((dx, dy), c)| {
+                (-1..=1).all(|ky| (-1..=1).all(|kx| (kx == 0 && ky == 0) || at(dx + kx, dy + ky) >= c))
+            })
+            .collect();
+        minima.sort_by(|p, q| p.1.total_cmp(&q.1));
+        minima.truncate(4);
+        if minima.is_empty() {
+            minima.push(((0, 0), 0.0));
+        }
+        // Nivel 1/4: afinar ±2 alrededor de cada candidato y quedarse con el mejor.
+        let mut best1 = ((0, 0), f64::MAX);
+        for (c, _) in minima {
+            let r = best_shift(&self.l1.data, &l1.data, l1.w, l1.h, (c.0 * 4, c.1 * 4), 2, 4, 2);
+            let dist = ((r.0.0 as f64).powi(2) + (r.0.1 as f64).powi(2)).sqrt();
+            let cost = r.1 * (1.0 + 0.002 * dist);
+            if cost < best1.1 {
+                best1 = (r.0, cost);
+            }
+        }
+        let s1 = best1.0;
+        // Tamaño completo: afinar ±2 con muestreo cada 4 píxeles.
+        best_shift(&self.ref_y, &f.y, f.w, f.h, (s1.0 * 4, s1.1 * 4), 2, 16, 4).0
+    }
+}
+
+struct Accum {
+    w: usize,
+    h: usize,
+    al: Aligner,
     acc_y: Vec<u32>,
     wt_y: Vec<u16>,
     acc_u: Vec<u32>,
@@ -349,62 +436,20 @@ impl Accum {
                 (256.0 * (t1 - d) / (t1 - t0)).round() as u16
             };
         }
-        let ref_l1 = downscale4_u8(&reference.y, w, h);
-        let ref_l2 = downscale4_u16(&ref_l1);
         let acc_y: Vec<u32> = reference.y.par_iter().map(|&v| v as u32 * 256).collect();
         let wt_y = vec![256u16; w * h];
         let acc_u: Vec<u32> = reference.u.par_iter().map(|&v| v as u32 * 256).collect();
         let acc_v: Vec<u32> = reference.v.par_iter().map(|&v| v as u32 * 256).collect();
         let wt_c = vec![256u16; (w / 2) * (h / 2)];
-        Accum { w, h, ref_y: reference.y, ref_l1, ref_l2, acc_y, wt_y, acc_u, acc_v, wt_c, lut, noise }
-    }
-
-    fn align(&self, f: &Yuv) -> (i32, i32) {
-        let l1 = downscale4_u8(&f.y, f.w, f.h);
-        let l2 = downscale4_u16(&l1);
-        // Nivel 1/16: hasta ±8 (±128 px reales). Se guardan los 4 mejores mínimos locales, porque
-        // con patrones repetidos (rejas, ventanas, azulejos) el mejor a esta escala puede ser falso.
-        let r2 = 8.min((self.ref_l2.w.min(self.ref_l2.h) / 4) as i32).max(1);
-        let costs = shift_costs(&self.ref_l2.data, &l2.data, l2.w, l2.h, (0, 0), r2, 1, 1, 0.01);
-        let side = (2 * r2 + 1) as usize;
-        let at = |dx: i32, dy: i32| -> f64 {
-            if dx.abs() > r2 || dy.abs() > r2 {
-                return f64::MAX;
-            }
-            costs[((dy + r2) as usize) * side + (dx + r2) as usize].1
-        };
-        let mut minima: Vec<((i32, i32), f64)> = costs
-            .iter()
-            .copied()
-            .filter(|&((dx, dy), c)| {
-                (-1..=1).all(|ky| (-1..=1).all(|kx| (kx == 0 && ky == 0) || at(dx + kx, dy + ky) >= c))
-            })
-            .collect();
-        minima.sort_by(|p, q| p.1.total_cmp(&q.1));
-        minima.truncate(4);
-        if minima.is_empty() {
-            minima.push(((0, 0), 0.0));
-        }
-        // Nivel 1/4: afinar ±2 alrededor de cada candidato y quedarse con el mejor.
-        let mut best1 = ((0, 0), f64::MAX);
-        for (c, _) in minima {
-            let r = best_shift(&self.ref_l1.data, &l1.data, l1.w, l1.h, (c.0 * 4, c.1 * 4), 2, 4, 2);
-            let dist = ((r.0.0 as f64).powi(2) + (r.0.1 as f64).powi(2)).sqrt();
-            let cost = r.1 * (1.0 + 0.002 * dist);
-            if cost < best1.1 {
-                best1 = (r.0, cost);
-            }
-        }
-        let s1 = best1.0;
-        // Tamaño completo: afinar ±2 con muestreo cada 4 píxeles.
-        best_shift(&self.ref_y, &f.y, f.w, f.h, (s1.0 * 4, s1.1 * 4), 2, 16, 4).0
+        let al = Aligner::new(reference.y, w, h);
+        Accum { w, h, al, acc_y, wt_y, acc_u, acc_v, wt_c, lut, noise }
     }
 
     fn add(&mut self, f: &Yuv) -> FrameStat {
         let (w, h) = (self.w, self.h);
-        let (dx, dy) = self.align(f);
+        let (dx, dy) = self.al.align(f);
         let lut = self.lut;
-        let ref_y = &self.ref_y;
+        let ref_y = &self.al.ref_y;
         let src = &f.y;
         let x0 = (-dx).max(0) as usize;
         let x1 = (w as i32 - dx).min(w as i32).max(0) as usize;
@@ -471,10 +516,7 @@ impl Accum {
         FrameStat { dx, dy, sharpness: 0.0, used_fraction: used as f32 / (w * h) as f32 }
     }
 
-    #[allow(clippy::needless_range_loop)]
     fn finish(self, recipe: Recipe) -> Rgba {
-        let (w, h) = (self.w, self.h);
-        let (cw, ch) = (w / 2, h / 2);
         // Promedios en escala x16 (0..4080) para no perder los decimales del promedio.
         let avg = |acc: &[u32], wt: &[u16]| -> Vec<u16> {
             acc.par_iter()
@@ -482,61 +524,310 @@ impl Accum {
                 .map(|(&a, &k)| ((a as u64 * 16 + k as u64 / 2) / k.max(1) as u64).min(4080) as u16)
                 .collect()
         };
-        let mut yv = avg(&self.acc_y, &self.wt_y);
-        let mut uv = avg(&self.acc_u, &self.wt_c);
-        let mut vv = avg(&self.acc_v, &self.wt_c);
+        let yv = avg(&self.acc_y, &self.wt_y);
+        let uv = avg(&self.acc_u, &self.wt_c);
+        let vv = avg(&self.acc_v, &self.wt_c);
         drop(self.acc_y);
         drop(self.wt_y);
+        render(yv, uv, vv, self.w, self.h, recipe, self.noise)
+    }
+}
 
-        let rc = recipe.chroma_denoise();
-        if rc > 0 {
-            uv = box_blur(&uv, cw, ch, rc);
-            vv = box_blur(&vv, cw, ch, rc);
-        }
-        let (rs, amount) = recipe.sharpen();
-        // Menos enfoque si hay mucho ruido (no queremos realzar granos).
-        let amount = amount * (1.0 - (self.noise / 20.0)).clamp(0.4, 1.0);
-        if amount > 0.0 {
-            let blurred = box_blur(&yv, w, h, rs);
-            yv.par_iter_mut().zip(blurred.par_iter()).for_each(|(p, &b)| {
-                let v = *p as f32 + amount * (*p as f32 - b as f32);
-                *p = v.clamp(0.0, 4080.0) as u16;
-            });
-        }
+/// Peso (0..1) de un tono verde/amarillo, como el de las hojas, a partir del color (U, V).
+fn foliage_weight(u: f32, v: f32) -> f32 {
+    let chroma = (u * u + v * v).sqrt();
+    if chroma < 1.0 {
+        return 0.0;
+    }
+    let mut ang = v.atan2(u).to_degrees();
+    if ang < 0.0 {
+        ang += 360.0;
+    }
+    let d = (ang - 212.0).abs();
+    let hue = (1.0 - d / 55.0).clamp(0.0, 1.0);
+    // Poco efecto en grises (casi sin color) para no teñirlos.
+    hue * (chroma / (18.0 * 16.0)).clamp(0.0, 1.0)
+}
 
-        // Tabla de ganancia por nivel de luz: la curva se aplica a la luz y el color se conserva.
-        let gain: Vec<f32> = (0..=4080)
-            .map(|i| {
-                let x = i as f32 / 4080.0;
-                let t = recipe.curve(x);
-                if x < 1e-4 { recipe.curve(1e-4) / 1e-4 } else { t / x }
-            })
-            .collect();
-        let sat = recipe.saturation();
-        let mut data = vec![0u8; w * h * 4];
-        data.par_chunks_mut(w * 4).enumerate().for_each(|(y, row)| {
-            let cy = (y / 2).min(ch - 1);
-            for x in 0..w {
-                let cx = (x / 2).min(cw - 1);
-                let yy = yv[y * w + x] as f32;
-                let u = uv[cy * cw + cx] as f32 - 2048.0;
-                let v = vv[cy * cw + cx] as f32 - 2048.0;
-                let g = gain[yv[y * w + x] as usize];
-                let yt = yy * g;
-                let r = yy + 1.402 * v;
-                let gg = yy - 0.344_136 * u - 0.714_136 * v;
-                let b = yy + 1.772 * u;
-                let r = yt + (r * g - yt) * sat;
-                let gg = yt + (gg * g - yt) * sat;
-                let b = yt + (b * g - yt) * sat;
-                let o = x * 4;
-                row[o] = (r / 16.0).round().clamp(0.0, 255.0) as u8;
-                row[o + 1] = (gg / 16.0).round().clamp(0.0, 255.0) as u8;
-                row[o + 2] = (b / 16.0).round().clamp(0.0, 255.0) as u8;
-                row[o + 3] = 255;
+/// Revelado final común: ruido de color, nitidez, claridad, curva, saturación y, bajo el agua,
+/// corrección de color por canal. Entradas en escala x16 (0..4080), U/V centrados en 2048.
+#[allow(clippy::needless_range_loop)]
+fn render(
+    mut yv: Vec<u16>,
+    mut uv: Vec<u16>,
+    mut vv: Vec<u16>,
+    w: usize,
+    h: usize,
+    recipe: Recipe,
+    noise: f32,
+) -> Rgba {
+    let (cw, ch) = (w / 2, h / 2);
+    let rc = recipe.chroma_denoise();
+    if rc > 0 {
+        uv = box_blur(&uv, cw, ch, rc);
+        vv = box_blur(&vv, cw, ch, rc);
+    }
+    let (rs, amount) = recipe.sharpen();
+    // Menos enfoque si hay mucho ruido (no queremos realzar granos).
+    let amount = amount * (1.0 - (noise / 20.0)).clamp(0.4, 1.0);
+    if amount > 0.0 {
+        let blurred = box_blur(&yv, w, h, rs);
+        yv.par_iter_mut().zip(blurred.par_iter()).for_each(|(p, &b)| {
+            let v = *p as f32 + amount * (*p as f32 - b as f32);
+            *p = v.clamp(0.0, 4080.0) as u16;
+        });
+    }
+    if let Some((r, k)) = recipe.clarity() {
+        let wide = box_blur(&box_blur(&yv, w, h, r), w, h, r);
+        yv.par_iter_mut().zip(wide.par_iter()).for_each(|(p, &b)| {
+            let v = *p as f32 + k * (*p as f32 - b as f32);
+            *p = v.clamp(0.0, 4080.0) as u16;
+        });
+    }
+
+    // Tabla de ganancia por nivel de luz: la curva se aplica a la luz y el color se conserva.
+    let gain: Vec<f32> = (0..=4080)
+        .map(|i| {
+            let x = i as f32 / 4080.0;
+            let t = recipe.curve(x);
+            if x < 1e-4 { recipe.curve(1e-4) / 1e-4 } else { t / x }
+        })
+        .collect();
+    let sat = recipe.saturation();
+    let plants = recipe == Recipe::Plants;
+    let pixel = |x: usize, y: usize| -> [f32; 3] {
+        let cy = (y / 2).min(ch - 1);
+        let cx = (x / 2).min(cw - 1);
+        let yy = yv[y * w + x] as f32;
+        let u = uv[cy * cw + cx] as f32 - 2048.0;
+        let v = vv[cy * cw + cx] as f32 - 2048.0;
+        let g = gain[yv[y * w + x] as usize];
+        let yt = yy * g;
+        let s = if plants { sat * (1.0 + 0.30 * foliage_weight(u, v)) } else { sat };
+        let r = yy + 1.402 * v;
+        let gg = yy - 0.344_136 * u - 0.714_136 * v;
+        let b = yy + 1.772 * u;
+        [yt + (r * g - yt) * s, yt + (gg * g - yt) * s, yt + (b * g - yt) * s]
+    };
+
+    // Bajo el agua: 1) balance "mundo gris" (el rojo se pierde con la profundidad), con límites;
+    // 2) estirar niveles en común para quitar la neblina.
+    let mut fix: Option<([f32; 3], [f32; 3], f32)> = None;
+    if recipe == Recipe::Underwater {
+        let mut sum = [0.0f64; 3];
+        let mut n = 0.0f64;
+        let mut samples: Vec<[f32; 3]> = Vec::new();
+        let mut y = 0;
+        while y < h {
+            let mut x = 0;
+            while x < w {
+                let p = pixel(x, y);
+                let l = 0.299 * p[0] + 0.587 * p[1] + 0.114 * p[2];
+                if l > 4080.0 * 0.04 && l < 4080.0 * 0.96 {
+                    for c in 0..3 {
+                        sum[c] += p[c].max(1.0) as f64;
+                    }
+                    n += 1.0;
+                }
+                samples.push(p);
+                x += 7;
+            }
+            y += 7;
+        }
+        if n > 10.0 && !samples.is_empty() {
+            let m = [sum[0] / n, sum[1] / n, sum[2] / n];
+            let gains = [(m[1] / m[0]).clamp(1.0, 4.0) as f32, 1.0, (m[1] / m[2]).clamp(0.6, 2.0) as f32];
+            let mut lo = [0.0f32; 3];
+            let mut maxes: Vec<f32> = Vec::with_capacity(samples.len());
+            for c in 0..3 {
+                let mut v: Vec<f32> = samples.iter().map(|p| p[c] * gains[c]).collect();
+                v.sort_by(|a, b| a.total_cmp(b));
+                lo[c] = v[(v.len() as f32 * 0.005) as usize];
+            }
+            for p in &samples {
+                maxes.push((0..3).map(|c| p[c] * gains[c] - lo[c]).fold(0.0, f32::max));
+            }
+            maxes.sort_by(|a, b| a.total_cmp(b));
+            let hi = maxes[((maxes.len() as f32 * 0.995) as usize).min(maxes.len() - 1)].max(400.0);
+            let stretch = (4080.0 / hi).clamp(1.0, 1.6);
+            fix = Some((gains, lo, stretch));
+        }
+    }
+
+    let mut data = vec![0u8; w * h * 4];
+    data.par_chunks_mut(w * 4).enumerate().for_each(|(y, row)| {
+        for x in 0..w {
+            let mut p = pixel(x, y);
+            if let Some((gains, lo, stretch)) = &fix {
+                for c in 0..3 {
+                    let corrected = (p[c] * gains[c] - lo[c]) * stretch;
+                    // Mezcla con el original para que no se vea artificial.
+                    p[c] = corrected * 0.9 + p[c] * 0.1;
+                }
+            }
+            let o = x * 4;
+            row[o] = (p[0] / 16.0).round().clamp(0.0, 255.0) as u8;
+            row[o + 1] = (p[1] / 16.0).round().clamp(0.0, 255.0) as u8;
+            row[o + 2] = (p[2] / 16.0).round().clamp(0.0, 255.0) as u8;
+            row[o + 3] = 255;
+        }
+    });
+    Rgba { w, h, data }
+}
+
+/// Apilado de enfoque: varias tomas con el enfoque en distintas distancias se juntan tomando de
+/// cada zona la toma más nítida (útil en macro, flores e insectos quietos).
+pub struct FocusStacker {
+    recipe: Recipe,
+    w: usize,
+    h: usize,
+    al: Option<Aligner>,
+    acc_y: Vec<f32>,
+    acc_u: Vec<f32>,
+    acc_v: Vec<f32>,
+    wsum: Vec<f32>,
+    noise: f32,
+    pub stats: Vec<FrameStat>,
+}
+
+impl FocusStacker {
+    pub fn new(recipe: Recipe) -> FocusStacker {
+        FocusStacker {
+            recipe,
+            w: 0,
+            h: 0,
+            al: None,
+            acc_y: Vec::new(),
+            acc_u: Vec::new(),
+            acc_v: Vec::new(),
+            wsum: Vec::new(),
+            noise: 2.0,
+            stats: Vec::new(),
+        }
+    }
+
+    pub fn frames(&self) -> usize {
+        self.stats.len()
+    }
+
+    /// Nitidez local a media resolución (laplaciano suavizado).
+    fn energy(f: &Yuv) -> Vec<f32> {
+        let (cw, ch) = (f.w / 2, f.h / 2);
+        let mut half = vec![0u16; cw * ch];
+        half.par_chunks_mut(cw).enumerate().for_each(|(y, row)| {
+            for (x, o) in row.iter_mut().enumerate() {
+                let a = (2 * y) * f.w + 2 * x;
+                *o = f.y[a] as u16 + f.y[a + 1] as u16 + f.y[a + f.w] as u16 + f.y[a + f.w + 1] as u16;
             }
         });
-        Rgba { w, h, data }
+        let mut lap = vec![0u16; cw * ch];
+        lap.par_chunks_mut(cw).enumerate().for_each(|(y, row)| {
+            if y == 0 || y + 1 >= ch {
+                return;
+            }
+            for x in 1..cw - 1 {
+                let c = half[y * cw + x] as i32 * 4;
+                let n = half[(y - 1) * cw + x] as i32
+                    + half[(y + 1) * cw + x] as i32
+                    + half[y * cw + x - 1] as i32
+                    + half[y * cw + x + 1] as i32;
+                row[x] = ((c - n).unsigned_abs() / 4).min(4080) as u16;
+            }
+        });
+        let smooth = box_blur(&box_blur(&lap, cw, ch, 3), cw, ch, 3);
+        smooth.into_iter().map(|v| v as f32).collect()
+    }
+
+    pub fn push(&mut self, f: Yuv) {
+        if self.al.is_none() {
+            self.w = f.w;
+            self.h = f.h;
+            self.noise = estimate_noise(&f.y, f.w, f.h);
+            self.acc_y = vec![0.0; f.w * f.h];
+            self.acc_u = vec![0.0; (f.w / 2) * (f.h / 2)];
+            self.acc_v = vec![0.0; (f.w / 2) * (f.h / 2)];
+            self.wsum = vec![0.0; (f.w / 2) * (f.h / 2)];
+            self.al = Some(Aligner::new(f.y.clone(), f.w, f.h));
+        }
+        if f.w != self.w || f.h != self.h {
+            return;
+        }
+        let (dx, dy) = self.al.as_ref().map(|a| a.align(&f)).unwrap_or((0, 0));
+        let (w, h) = (self.w, self.h);
+        let (cw, ch) = (w / 2, h / 2);
+        let e = Self::energy(&f);
+        // Peso fuerte para la toma más nítida en cada zona.
+        let cdx = (dx as f32 / 2.0).round() as i32;
+        let cdy = (dy as f32 / 2.0).round() as i32;
+        let weight = |cx: usize, cy: usize| -> Option<f32> {
+            let sx = cx as i32 + cdx;
+            let sy = cy as i32 + cdy;
+            if sx < 0 || sy < 0 || sx >= cw as i32 || sy >= ch as i32 {
+                return None;
+            }
+            let v = e[sy as usize * cw + sx as usize] / 4.0 + 0.5;
+            Some((v * v) * (v * v) * 1e-2)
+        };
+        // Color y suma de pesos a media resolución.
+        self.acc_u
+            .par_chunks_mut(cw)
+            .zip(self.acc_v.par_chunks_mut(cw))
+            .zip(self.wsum.par_chunks_mut(cw))
+            .enumerate()
+            .for_each(|(cy, ((au, av), ws))| {
+                for cx in 0..cw {
+                    if let Some(k) = weight(cx, cy) {
+                        let s = (cy as i32 + cdy) as usize * cw + (cx as i32 + cdx) as usize;
+                        au[cx] += k * f.u[s] as f32;
+                        av[cx] += k * f.v[s] as f32;
+                        ws[cx] += k;
+                    }
+                }
+            });
+        // Luz a resolución completa con el peso del bloque 2x2.
+        self.acc_y.par_chunks_mut(w).enumerate().for_each(|(y, row)| {
+            let sy = y as i32 + dy;
+            if sy < 0 || sy >= h as i32 {
+                return;
+            }
+            for (x, out) in row.iter_mut().enumerate() {
+                let sx = x as i32 + dx;
+                if sx < 0 || sx >= w as i32 {
+                    continue;
+                }
+                if let Some(k) = weight(x / 2, y / 2) {
+                    *out += k * f.y[sy as usize * w + sx as usize] as f32;
+                }
+            }
+        });
+        self.stats.push(FrameStat { dx, dy, sharpness: 0.0, used_fraction: 1.0 });
+    }
+
+    pub fn finish(self) -> Option<Rgba> {
+        self.al.as_ref()?;
+        let (w, h) = (self.w, self.h);
+        let cw = w / 2;
+        let ch = h / 2;
+        let ws = &self.wsum;
+        let yv: Vec<u16> = self
+            .acc_y
+            .par_iter()
+            .enumerate()
+            .map(|(i, a)| {
+                let (x, y) = (i % w, i / w);
+                let k = ws[(y / 2).min(ch - 1) * cw + (x / 2).min(cw - 1)];
+                if k > 0.0 { ((a / k) * 16.0).clamp(0.0, 4080.0) as u16 } else { 0 }
+            })
+            .collect();
+        let cvt = |acc: &[f32]| -> Vec<u16> {
+            acc.par_iter()
+                .zip(ws.par_iter())
+                .map(|(a, k)| if *k > 0.0 { ((a / k) * 16.0).clamp(0.0, 4080.0) as u16 } else { 2048 })
+                .collect()
+        };
+        let uv = cvt(&self.acc_u);
+        let vv = cvt(&self.acc_v);
+        Some(render(yv, uv, vv, w, h, self.recipe, self.noise))
     }
 }
 
@@ -710,7 +1001,7 @@ mod tests {
         let (w, h) = (8usize, 4usize);
         let y: Vec<u8> = (0..(10 * h)).map(|i| i as u8).collect(); // paso de fila 10
         // NV21 entrelazado V,U con paso de fila 10
-        let mut vu = vec![0u8; 10 * 2];
+        let mut vu = [0u8; 10 * 2];
         for r in 0..2 {
             for c in 0..4 {
                 vu[r * 10 + c * 2] = 100 + (r * 4 + c) as u8; // V
@@ -845,9 +1136,138 @@ mod tests {
         assert_eq!(&img.data[0..4], &[128, 128, 128, 255]);
     }
 
+    /// Desenfoque horizontal de una caja de 2r+1 (para simular desenfoque de la lente).
+    fn blur_frame(f: &Yuv, r: usize) -> Yuv {
+        let (w, h) = (f.w, f.h);
+        let mut y = f.y.clone();
+        for yy in 0..h {
+            for xx in 0..w {
+                let mut s = 0u32;
+                let mut n = 0u32;
+                for k in xx.saturating_sub(r)..=(xx + r).min(w - 1) {
+                    for j in yy.saturating_sub(r)..=(yy + r).min(h - 1) {
+                        s += f.y[j * w + k] as u32;
+                        n += 1;
+                    }
+                }
+                y[yy * w + xx] = (s / n) as u8;
+            }
+        }
+        Yuv { w, h, y, u: f.u.clone(), v: f.v.clone() }
+    }
+
+    fn grad_energy(img: &Rgba, x0: usize, x1: usize) -> f64 {
+        let w = img.w;
+        let mut e = 0.0;
+        for y in 20..img.h - 20 {
+            for x in x0..x1 - 1 {
+                let a = img.data[(y * w + x) * 4 + 1] as f64;
+                let b = img.data[(y * w + x + 1) * 4 + 1] as f64;
+                e += (a - b).abs();
+            }
+        }
+        e
+    }
+
+    #[test]
+    fn focus_stack_takes_sharp_parts() {
+        let (w, h) = (320usize, 240usize);
+        let mut rng = Rng(5);
+        let sharp = make_frame(w, h, 0.0, 0.0, 1.0, &mut rng);
+        let blurred = blur_frame(&sharp, 3);
+        // Toma A: izquierda nítida, derecha borrosa. Toma B: al revés.
+        let mix = |left_sharp: bool| {
+            let mut f = Yuv { w, h, y: sharp.y.clone(), u: sharp.u.clone(), v: sharp.v.clone() };
+            for yy in 0..h {
+                for xx in 0..w {
+                    let use_sharp = (xx < w / 2) == left_sharp;
+                    if !use_sharp {
+                        f.y[yy * w + xx] = blurred.y[yy * w + xx];
+                    }
+                }
+            }
+            f
+        };
+        let a = mix(true);
+        let b = mix(false);
+        let mut st = FocusStacker::new(Recipe::Plain);
+        st.push(Yuv { w, h, y: a.y.clone(), u: a.u.clone(), v: a.v.clone() });
+        st.push(b);
+        let out = st.finish().unwrap();
+        let mut only_a = FocusStacker::new(Recipe::Plain);
+        only_a.push(a);
+        let ref_a = only_a.finish().unwrap();
+        let left = grad_energy(&out, 20, w / 2 - 20);
+        let right = grad_energy(&out, w / 2 + 20, w - 20);
+        let right_a = grad_energy(&ref_a, w / 2 + 20, w - 20);
+        let left_a = grad_energy(&ref_a, 20, w / 2 - 20);
+        eprintln!("izq {left:.0} vs A {left_a:.0}; der {right:.0} vs A {right_a:.0}");
+        assert!(right > right_a * 1.5, "la derecha debe salir nítida");
+        assert!(left > left_a * 0.8, "la izquierda debe seguir nítida");
+    }
+
+    #[test]
+    fn underwater_restores_red() {
+        let (w, h) = (200usize, 150usize);
+        // Escena gris/colorida vista "bajo el agua": rojo atenuado y tinte azul-verde.
+        let mut st = Stacker::new(Recipe::Underwater, 1);
+        let mut y = vec![0u8; w * h];
+        let mut u = vec![0u8; w * h / 4];
+        let mut v = vec![0u8; w * h / 4];
+        for yy in 0..h {
+            for xx in 0..w {
+                let base = 60.0 + 120.0 * (xx as f32 / w as f32);
+                let (r, g, b) = (base * 0.35, base * 0.9, base * 1.0);
+                y[yy * w + xx] = (0.299 * r + 0.587 * g + 0.114 * b) as u8;
+                if yy % 2 == 0 && xx % 2 == 0 {
+                    let cb = 128.0 - 0.168_736 * r - 0.331_264 * g + 0.5 * b;
+                    let cr = 128.0 + 0.5 * r - 0.418_688 * g - 0.081_312 * b;
+                    u[(yy / 2) * (w / 2) + xx / 2] = cb as u8;
+                    v[(yy / 2) * (w / 2) + xx / 2] = cr as u8;
+                }
+            }
+        }
+        st.push(Yuv { w, h, y, u, v });
+        let out = st.finish().unwrap();
+        let (mut sr, mut sg) = (0.0f64, 0.0f64);
+        for p in out.data.chunks_exact(4) {
+            sr += p[0] as f64;
+            sg += p[1] as f64;
+        }
+        let ratio = sr / sg;
+        eprintln!("rojo/verde después: {ratio:.2} (antes ~0.39)");
+        assert!(ratio > 0.7, "el rojo no se recuperó: {ratio}");
+    }
+
+    #[test]
+    fn foliage_weight_prefers_greens() {
+        // Verde puro y amarillo-verdoso pesan; rojo y azul no.
+        let uv = |r: f32, g: f32, b: f32| {
+            (
+                (-0.168_736 * r - 0.331_264 * g + 0.5 * b) * 16.0,
+                (0.5 * r - 0.418_688 * g - 0.081_312 * b) * 16.0,
+            )
+        };
+        let (u, v) = uv(60.0, 200.0, 40.0);
+        assert!(foliage_weight(u, v) > 0.5);
+        let (u, v) = uv(220.0, 30.0, 30.0);
+        assert!(foliage_weight(u, v) < 0.05);
+        let (u, v) = uv(30.0, 60.0, 220.0);
+        assert!(foliage_weight(u, v) < 0.05);
+    }
+
     #[test]
     fn curves_are_monotonic() {
-        for r in [Recipe::Night, Recipe::Sunset, Recipe::Moon, Recipe::Plain] {
+        for r in [
+            Recipe::Night,
+            Recipe::Sunset,
+            Recipe::Moon,
+            Recipe::Plain,
+            Recipe::Hdr,
+            Recipe::Macro,
+            Recipe::Plants,
+            Recipe::Underwater,
+        ] {
             let mut prev = -1.0;
             for i in 0..=1000 {
                 let v = r.curve(i as f32 / 1000.0);

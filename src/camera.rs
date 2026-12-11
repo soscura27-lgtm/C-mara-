@@ -5,6 +5,7 @@
 //! - Las vistas previas llegan a un `AImageReader` privado cuyo búfer se dibuja directo en la GPU
 //!   (cero copias). Las fotos JPEG y los cuadros YUV llegan a sus propios lectores.
 
+use crate::color::{Profile, SensorColor};
 use crate::settings::Flash;
 use android_activity::AndroidAppWaker;
 use ndk_sys as ffi;
@@ -29,6 +30,7 @@ pub mod val {
     pub const AE_MODE_ON_ALWAYS_FLASH: u8 = 3;
     pub const AF_MODE_OFF: u8 = 0;
     pub const AF_MODE_AUTO: u8 = 1;
+    pub const AF_MODE_MACRO: u8 = 2;
     pub const AF_MODE_CONTINUOUS_VIDEO: u8 = 3;
     pub const AF_MODE_CONTINUOUS_PICTURE: u8 = 4;
     pub const AF_TRIGGER_IDLE: u8 = 0;
@@ -47,9 +49,10 @@ pub mod val {
     pub const AE_STATE_CONVERGED: u8 = 2;
     pub const AE_STATE_LOCKED: u8 = 3;
     pub const AE_STATE_FLASH_REQUIRED: u8 = 4;
-    pub const AE_STATE_PRECAPTURE: u8 = 5;
     pub const AF_STATE_INACTIVE: u8 = 0;
+    pub const AF_STATE_PASSIVE_SCAN: u8 = 1;
     pub const AF_STATE_PASSIVE_FOCUSED: u8 = 2;
+    pub const AF_STATE_ACTIVE_SCAN: u8 = 3;
     pub const AF_STATE_FOCUSED_LOCKED: u8 = 4;
     pub const AF_STATE_NOT_FOCUSED_LOCKED: u8 = 5;
     pub const LENS_FACING_FRONT: u8 = 0;
@@ -71,6 +74,10 @@ pub mod val {
 pub const FMT_PRIVATE: i32 = 34;
 pub const FMT_YUV: i32 = 35;
 pub const FMT_JPEG: i32 = 256;
+pub const FMT_RAW16: i32 = 32;
+
+/// Matriz 3x3 como fracciones (así la pide Camera2 y así se guarda en DNG).
+pub type RatMat = [(i32, i32); 9];
 
 const GPU_SAMPLED: u64 = 1 << 8; // AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE
 
@@ -105,6 +112,32 @@ impl Meta {
         self.entry(t)
             .map(|e| unsafe { std::slice::from_raw_parts(e.data.f, e.count as usize).to_vec() })
             .unwrap_or_default()
+    }
+    pub fn rationals(&self, t: u32) -> Vec<(i32, i32)> {
+        self.entry(t)
+            .map(|e| unsafe {
+                std::slice::from_raw_parts(e.data.r, e.count as usize)
+                    .iter()
+                    .map(|r| (r.numerator, r.denominator))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+    pub fn f64s(&self, t: u32) -> Vec<f64> {
+        self.entry(t)
+            .map(|e| unsafe { std::slice::from_raw_parts(e.data.d, e.count as usize).to_vec() })
+            .unwrap_or_default()
+    }
+    /// Matriz 3x3 en fracciones, si viene completa.
+    pub fn ratmat(&self, t: u32) -> Option<RatMat> {
+        let v = self.rationals(t);
+        if v.len() == 9 && v.iter().all(|r| r.1 != 0) {
+            let mut m = [(0, 1); 9];
+            m.copy_from_slice(&v);
+            Some(m)
+        } else {
+            None
+        }
     }
     pub fn rational(&self, t: u32) -> Option<f32> {
         self.entry(t).map(|e| {
@@ -159,6 +192,41 @@ pub struct CamInfo {
     pub sensor_mm: (f32, f32),
     pub max_regions: (i32, i32, i32),
     pub ts_realtime: bool,
+    /// La cámara no venía en la lista oficial (Xiaomi a veces esconde el gran angular o el macro).
+    pub hidden: bool,
+    pub physical_ids: Vec<String>,
+    pub tonemap_curve: bool,
+    pub tonemap_points: i32,
+    /// Datos del sensor para RAW (DNG) y balance en Kelvin.
+    pub cfa: u8,
+    pub black_pattern: [i32; 4],
+    pub white_level: i32,
+    pub pixel_array: (i32, i32),
+    pub precorr: (i32, i32, i32, i32),
+    pub color1: Option<RatMat>,
+    pub color2: Option<RatMat>,
+    pub forward1: Option<RatMat>,
+    pub forward2: Option<RatMat>,
+    pub calib1: Option<RatMat>,
+    pub calib2: Option<RatMat>,
+    pub illum1: u8,
+    pub illum2: u8,
+}
+
+pub fn ratmat_f32(m: &RatMat) -> [f32; 9] {
+    let mut r = [0.0; 9];
+    for (i, (n, d)) in m.iter().enumerate() {
+        r[i] = *n as f32 / (*d).max(1) as f32;
+    }
+    r
+}
+
+pub fn f32_ratmat(m: &[f32; 9]) -> RatMat {
+    let mut r = [(0, 10_000); 9];
+    for (i, v) in m.iter().enumerate() {
+        r[i] = ((v * 10_000.0).round() as i32, 10_000);
+    }
+    r
 }
 
 impl CamInfo {
@@ -220,6 +288,84 @@ impl CamInfo {
             sensor_mm: if phys.len() == 2 { (phys[0], phys[1]) } else { (6.4, 4.8) },
             max_regions: if regions.len() == 3 { (regions[0], regions[1], regions[2]) } else { (0, 0, 0) },
             ts_realtime: m.u8(tag!(ACAMERA_SENSOR_INFO_TIMESTAMP_SOURCE)) == Some(val::TS_SOURCE_REALTIME),
+            hidden: false,
+            physical_ids: {
+                // Lista de IDs separados por '\0'.
+                let raw = m.u8s(tag!(ACAMERA_LOGICAL_MULTI_CAMERA_PHYSICAL_IDS));
+                raw.split(|b| *b == 0)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| String::from_utf8_lossy(s).into_owned())
+                    .collect()
+            },
+            tonemap_curve: m.u8s(tag!(ACAMERA_TONEMAP_AVAILABLE_TONE_MAP_MODES)).contains(&0),
+            tonemap_points: m.i32(tag!(ACAMERA_TONEMAP_MAX_CURVE_POINTS)).unwrap_or(0),
+            cfa: m.u8(tag!(ACAMERA_SENSOR_INFO_COLOR_FILTER_ARRANGEMENT)).unwrap_or(0),
+            black_pattern: {
+                let b = m.i32s(tag!(ACAMERA_SENSOR_BLACK_LEVEL_PATTERN));
+                if b.len() == 4 { [b[0], b[1], b[2], b[3]] } else { [64; 4] }
+            },
+            white_level: m.i32(tag!(ACAMERA_SENSOR_INFO_WHITE_LEVEL)).unwrap_or(1023),
+            pixel_array: {
+                let p = m.i32s(tag!(ACAMERA_SENSOR_INFO_PIXEL_ARRAY_SIZE));
+                if p.len() == 2 { (p[0], p[1]) } else { (0, 0) }
+            },
+            precorr: {
+                let p = m.i32s(tag!(ACAMERA_SENSOR_INFO_PRE_CORRECTION_ACTIVE_ARRAY_SIZE));
+                if p.len() == 4 { (p[0], p[1], p[2], p[3]) } else { (0, 0, 0, 0) }
+            },
+            color1: m.ratmat(tag!(ACAMERA_SENSOR_COLOR_TRANSFORM1)),
+            color2: m.ratmat(tag!(ACAMERA_SENSOR_COLOR_TRANSFORM2)),
+            forward1: m.ratmat(tag!(ACAMERA_SENSOR_FORWARD_MATRIX1)),
+            forward2: m.ratmat(tag!(ACAMERA_SENSOR_FORWARD_MATRIX2)),
+            calib1: m.ratmat(tag!(ACAMERA_SENSOR_CALIBRATION_TRANSFORM1)),
+            calib2: m.ratmat(tag!(ACAMERA_SENSOR_CALIBRATION_TRANSFORM2)),
+            illum1: m.u8(tag!(ACAMERA_SENSOR_REFERENCE_ILLUMINANT1)).unwrap_or(21),
+            illum2: m.u8(tag!(ACAMERA_SENSOR_REFERENCE_ILLUMINANT2)).unwrap_or(0),
+        }
+    }
+
+    /// Control manual de color (balance en Kelvin, ganancias propias).
+    pub fn manual_color(&self) -> bool {
+        self.caps.contains(&2) && self.awb_modes.contains(&0)
+    }
+
+    /// RAW (DNG) disponible.
+    pub fn raw_size(&self) -> Option<(i32, i32)> {
+        if !self.caps.contains(&3) {
+            return None;
+        }
+        // Sin pasar de ~52 MP: un RAW de 200 MP pesa 400 MB en memoria.
+        self.sizes(FMT_RAW16).into_iter().find(|s| (s.0 as i64 * s.1 as i64) <= 52_000_000)
+    }
+
+    pub fn sensor_color(&self) -> SensorColor {
+        SensorColor {
+            color1: self.color1.as_ref().map(ratmat_f32),
+            color2: self.color2.as_ref().map(ratmat_f32),
+            forward1: self.forward1.as_ref().map(ratmat_f32),
+            forward2: self.forward2.as_ref().map(ratmat_f32),
+            calib1: self.calib1.as_ref().map(ratmat_f32),
+            calib2: self.calib2.as_ref().map(ratmat_f32),
+            illum1: self.illum1,
+            illum2: self.illum2,
+        }
+    }
+
+    /// Nombre de la lente para mostrar.
+    pub fn lens_kind(&self, main_fov: f32) -> &'static str {
+        if self.is_front() {
+            return "Frontal";
+        }
+        let mp = self.sizes(FMT_JPEG).first().map(|s| s.0 as f32 * s.1 as f32 / 1e6).unwrap_or(0.0);
+        let factor = (main_fov / 2.0).tan() / (self.fov() / 2.0).tan();
+        if mp > 0.0 && mp < 5.5 && self.min_focus == 0.0 {
+            "Macro"
+        } else if factor < 0.85 {
+            "Gran angular"
+        } else if factor > 1.6 {
+            "Teleobjetivo"
+        } else {
+            "Principal"
         }
     }
 
@@ -302,6 +448,17 @@ impl CamInfo {
 /// Lo último que reportó la cámara (para mostrar ISO, velocidad, enfoque...).
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Live {
+    pub awb_gains: Option<[f32; 4]>,
+    pub cc_transform: Option<RatMat>,
+    pub neutral: Option<[(i32, i32); 3]>,
+    pub dyn_black: Option<[f32; 4]>,
+    pub dyn_white: i32,
+    pub noise: [f64; 8],
+    pub noise_len: u8,
+    pub lens_moving: bool,
+    /// Cuántos disparos de enfoque / medición de flash ya confirmó la cámara en sus resultados.
+    pub af_triggers: u32,
+    pub ae_triggers: u32,
     pub ae_state: u8,
     pub af_state: u8,
     pub exposure_ns: i64,
@@ -373,6 +530,12 @@ unsafe extern "C" fn on_capture_completed(
         if let Some(v) = m.u8(tag!(ACAMERA_CONTROL_AF_STATE)) {
             l.af_state = v;
         }
+        if m.u8(tag!(ACAMERA_CONTROL_AF_TRIGGER)) == Some(val::AF_TRIGGER_START) {
+            l.af_triggers = l.af_triggers.wrapping_add(1);
+        }
+        if m.u8(tag!(ACAMERA_CONTROL_AE_PRECAPTURE_TRIGGER)) == Some(val::AE_PRECAPTURE_START) {
+            l.ae_triggers = l.ae_triggers.wrapping_add(1);
+        }
         if let Some(v) = m.i64(tag!(ACAMERA_SENSOR_EXPOSURE_TIME)) {
             l.exposure_ns = v;
         }
@@ -390,6 +553,34 @@ unsafe extern "C" fn on_capture_completed(
         }
         if let Some(v) = m.i64(tag!(ACAMERA_SENSOR_FRAME_DURATION)) {
             l.frame_ns = v;
+        }
+        l.lens_moving = m.u8(tag!(ACAMERA_LENS_STATE)) == Some(1);
+        // Solo guardar el balance cuando lo decidió la cámara (no el que pusimos a mano).
+        if m.u8(tag!(ACAMERA_CONTROL_AWB_MODE)) == Some(val::AWB_MODE_AUTO) {
+            let g = m.f32s(tag!(ACAMERA_COLOR_CORRECTION_GAINS));
+            if g.len() == 4 && g.iter().all(|v| *v > 0.0) {
+                l.awb_gains = Some([g[0], g[1], g[2], g[3]]);
+            }
+            if let Some(t) = m.ratmat(tag!(ACAMERA_COLOR_CORRECTION_TRANSFORM)) {
+                l.cc_transform = Some(t);
+            }
+        }
+        let n = m.rationals(tag!(ACAMERA_SENSOR_NEUTRAL_COLOR_POINT));
+        if n.len() == 3 {
+            l.neutral = Some([n[0], n[1], n[2]]);
+        }
+        let b = m.f32s(tag!(ACAMERA_SENSOR_DYNAMIC_BLACK_LEVEL));
+        if b.len() == 4 {
+            l.dyn_black = Some([b[0], b[1], b[2], b[3]]);
+        }
+        if let Some(w) = m.i32(tag!(ACAMERA_SENSOR_DYNAMIC_WHITE_LEVEL)) {
+            l.dyn_white = w;
+        }
+        let np = m.f64s(tag!(ACAMERA_SENSOR_NOISE_PROFILE));
+        if !np.is_empty() {
+            let k = np.len().min(8);
+            l.noise[..k].copy_from_slice(&np[..k]);
+            l.noise_len = k as u8;
         }
         l.seq = l.seq.wrapping_add(1);
     }
@@ -434,8 +625,65 @@ pub trait YuvSink: Send + Sync {
     fn on_frame_available(&self);
 }
 
+/// Quien recibe los RAW: ancho, alto y muestras de 16 bits ya compactadas.
+pub trait RawSink: Send + Sync {
+    fn on_raw(&self, w: u32, h: u32, data: Vec<u16>);
+}
+
+/// Los tres receptores de imágenes de una sesión.
+#[derive(Clone)]
+pub struct Sinks {
+    pub jpeg: Arc<dyn JpegSink>,
+    pub yuv: Arc<dyn YuvSink>,
+    pub raw: Arc<dyn RawSink>,
+}
+
 struct JpegCtx(Arc<dyn JpegSink>);
 struct YuvCtx(Arc<dyn YuvSink>);
+struct RawCtx(Arc<dyn RawSink>);
+
+unsafe extern "C" fn on_raw_image(ctx: *mut c_void, reader: *mut ffi::AImageReader) {
+    let c = unsafe { &*(ctx as *const RawCtx) };
+    loop {
+        let mut img: *mut ffi::AImage = null_mut();
+        if unsafe { ffi::AImageReader_acquireNextImage(reader, &mut img) } != ffi::media_status_t::AMEDIA_OK
+            || img.is_null()
+        {
+            break;
+        }
+        let copied = unsafe {
+            let (mut w, mut h, mut row, mut pix) = (0, 0, 0, 0);
+            let mut data: *mut u8 = null_mut();
+            let mut len: c_int = 0;
+            ffi::AImage_getWidth(img, &mut w);
+            ffi::AImage_getHeight(img, &mut h);
+            ffi::AImage_getPlaneRowStride(img, 0, &mut row);
+            ffi::AImage_getPlanePixelStride(img, 0, &mut pix);
+            let ok = ffi::AImage_getPlaneData(img, 0, &mut data, &mut len) == ffi::media_status_t::AMEDIA_OK;
+            if ok
+                && !data.is_null()
+                && w > 0
+                && h > 0
+                && pix == 2
+                && (row as i64 * (h as i64 - 1) + w as i64 * 2) <= len as i64
+            {
+                let src = std::slice::from_raw_parts(data, len as usize);
+                let mut out = Vec::with_capacity((w * h) as usize);
+                for y in 0..h as usize {
+                    let r = &src[y * row as usize..y * row as usize + w as usize * 2];
+                    out.extend(r.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])));
+                }
+                Some((w as u32, h as u32, out))
+            } else {
+                None
+            }
+        };
+        unsafe { ffi::AImage_delete(img) };
+        if let Some((w, h, d)) = copied {
+            c.0.on_raw(w, h, d);
+        }
+    }
+}
 
 unsafe extern "C" fn on_jpeg_image(ctx: *mut c_void, reader: *mut ffi::AImageReader) {
     let c = unsafe { &*(ctx as *const JpegCtx) };
@@ -506,6 +754,7 @@ struct Output {
     target: *mut ffi::ACameraOutputTarget,
     _jpeg: Option<Box<JpegCtx>>,
     _yuv: Option<Box<YuvCtx>>,
+    _raw: Option<Box<RawCtx>>,
     yuv_handle: Option<Arc<YuvReader>>,
 }
 
@@ -531,6 +780,7 @@ impl Output {
             target: null_mut(),
             _jpeg: None,
             _yuv: None,
+            _raw: None,
             yuv_handle: None,
         };
         o.make_targets()?;
@@ -547,6 +797,7 @@ impl Output {
             target: null_mut(),
             _jpeg: None,
             _yuv: None,
+            _raw: None,
             yuv_handle: None,
         };
         o.make_targets()?;
@@ -607,6 +858,8 @@ pub struct PipelineCfg {
     pub still: Still,
     /// Superficie de entrada del codificador de video (se adquiere una referencia propia).
     pub encoder: Option<*mut ffi::ANativeWindow>,
+    /// Tamaño del RAW (si se van a guardar DNG).
+    pub raw: Option<(i32, i32)>,
 }
 
 struct Bundle {
@@ -616,6 +869,7 @@ struct Bundle {
     preview_idx: usize,
     still_idx: Option<usize>,
     encoder_idx: Option<usize>,
+    raw_idx: Option<usize>,
     flags: Arc<SessionFlags>,
     _state_cb: Box<ffi::ACameraCaptureSession_stateCallbacks>,
     held: VecDeque<*mut ffi::AImage>,
@@ -692,6 +946,15 @@ pub struct Controls {
     pub af_trigger: u8,
     pub ae_trigger: u8,
     pub preview_aspect: f32,
+    /// Balance de blancos propio: ganancias y matriz (requiere control manual de color).
+    pub wb_manual: Option<([f32; 4], RatMat)>,
+    pub profile: Profile,
+    /// En fotos: guardar también RAW.
+    pub raw: bool,
+    /// Enfoque por toque en modo macro (busca de cerca).
+    pub af_macro: bool,
+    /// Pedido de video (enfoque continuo de video).
+    pub video: bool,
 }
 
 impl Default for Controls {
@@ -715,6 +978,11 @@ impl Default for Controls {
             af_trigger: val::AF_TRIGGER_IDLE,
             ae_trigger: val::AE_PRECAPTURE_IDLE,
             preview_aspect: 4.0 / 3.0,
+            wb_manual: None,
+            profile: Profile::Normal,
+            raw: false,
+            af_macro: false,
+            video: false,
         }
     }
 }
@@ -731,6 +999,9 @@ pub struct CameraCtl {
     pub shared: Arc<Shared>,
     seen_frames: u64,
     generation: u64,
+    /// IDs que el sistema reporta y los que existen pero no sirven para fotos (diagnóstico).
+    pub listed: Vec<String>,
+    pub skipped: Vec<String>,
 }
 
 /// Búfer de vista previa listo para dibujar.
@@ -776,6 +1047,8 @@ impl CameraCtl {
             shared,
             seen_frames: 0,
             generation: 0,
+            listed: Vec::new(),
+            skipped: Vec::new(),
         };
         ctl.enumerate();
         Ok(ctl)
@@ -783,20 +1056,30 @@ impl CameraCtl {
 
     fn enumerate(&mut self) {
         let mut list: *mut ffi::ACameraIdList = null_mut();
+        let mut ids: Vec<CString> = Vec::new();
         if unsafe { ffi::ACameraManager_getCameraIdList(self.mgr, &mut list) }
-            != ffi::camera_status_t::ACAMERA_OK
-            || list.is_null()
+            == ffi::camera_status_t::ACAMERA_OK
+            && !list.is_null()
         {
-            return;
+            ids = unsafe {
+                let l = &*list;
+                (0..l.numCameras.max(0) as usize)
+                    .map(|i| std::ffi::CStr::from_ptr(*l.cameraIds.add(i)).to_owned())
+                    .collect()
+            };
+            unsafe { ffi::ACameraManager_deleteCameraIdList(list) };
         }
-        let ids: Vec<CString> = unsafe {
-            let l = &*list;
-            (0..l.numCameras.max(0) as usize)
-                .map(|i| std::ffi::CStr::from_ptr(*l.cameraIds.add(i)).to_owned())
-                .collect()
-        };
-        unsafe { ffi::ACameraManager_deleteCameraIdList(list) };
-        for id in ids {
+        self.listed = ids.iter().map(|i| i.to_string_lossy().into_owned()).collect();
+        // Algunas marcas (Xiaomi) esconden el gran angular y el macro de la lista para otras
+        // apps, pero a veces sí dejan leerlos y abrirlos por número: se prueban del 0 al 31.
+        let mut candidates: Vec<(CString, bool)> = ids.into_iter().map(|i| (i, false)).collect();
+        for n in 0..32 {
+            let id = CString::new(n.to_string()).expect("id");
+            if !candidates.iter().any(|(c, _)| *c == id) {
+                candidates.push((id, true));
+            }
+        }
+        for (id, hidden) in candidates {
             let mut chars: *mut ffi::ACameraMetadata = null_mut();
             if unsafe { ffi::ACameraManager_getCameraCharacteristics(self.mgr, id.as_ptr(), &mut chars) }
                 != ffi::camera_status_t::ACAMERA_OK
@@ -804,21 +1087,27 @@ impl CameraCtl {
             {
                 continue;
             }
-            let info = CamInfo::read(id, &Meta(chars));
+            let mut info = CamInfo::read(id, &Meta(chars));
             unsafe { ffi::ACameraMetadata_free(chars) };
+            info.hidden = hidden;
             // Solo cámaras que sirven para fotos normales y que entregan vista previa.
             if info.caps.contains(&0) && !info.sizes(FMT_PRIVATE).is_empty() {
                 log::info!(
-                    "Cámara {:?}: lado {} giro {} nivel {} manual {} zoom {:?} enfoque mín {}",
+                    "Cámara {:?}{}: lado {} giro {} nivel {} manual {} RAW {} zoom {:?} enfoque mín {} focal {:.2} mm",
                     info.id,
+                    if hidden { " (oculta)" } else { "" },
                     info.facing,
                     info.orientation,
                     info.hw_level,
                     info.manual_sensor(),
+                    info.raw_size().is_some(),
                     info.zoom,
-                    info.min_focus
+                    info.min_focus,
+                    info.focal
                 );
                 self.cams.push(info);
+            } else {
+                self.skipped.push(info.id.to_string_lossy().into_owned());
             }
         }
     }
@@ -829,19 +1118,23 @@ impl CameraCtl {
         self.cams.iter().position(|c| c.facing == want).or(if self.cams.is_empty() { None } else { Some(0) })
     }
 
-    /// Cámaras traseras distintas a la principal, con su factor de zoom equivalente (p. ej. 0.6).
-    pub fn lens_options(&self, main: usize) -> Vec<(usize, f32)> {
+    /// Otras cámaras del mismo lado que la principal: (índice, factor de zoom equivalente, tipo).
+    /// Incluye el macro aunque su ángulo se parezca al de la principal.
+    pub fn lens_options(&self, main: usize) -> Vec<(usize, f32, &'static str)> {
         let Some(m) = self.cams.get(main) else { return Vec::new() };
-        let tm = (m.fov() / 2.0).tan();
-        let mut v: Vec<(usize, f32)> = self
+        let main_fov = m.fov();
+        let tm = (main_fov / 2.0).tan();
+        let mut v: Vec<(usize, f32, &'static str)> = self
             .cams
             .iter()
             .enumerate()
             .filter(|(i, c)| *i != main && c.facing == m.facing)
-            .map(|(i, c)| (i, tm / (c.fov() / 2.0).tan()))
-            .filter(|(_, f)| (0.3..5.0).contains(f) && (f - 1.0).abs() > 0.15)
+            .map(|(i, c)| (i, tm / (c.fov() / 2.0).tan(), c.lens_kind(main_fov)))
+            .filter(|(_, f, kind)| *kind == "Macro" || ((0.3..5.0).contains(f) && (f - 1.0).abs() > 0.15))
             .collect();
         v.sort_by(|a, b| a.1.total_cmp(&b.1));
+        // Una sola opción por tipo y factor parecido (evita repetidas de la misma lente).
+        v.dedup_by(|a, b| a.2 == b.2 && (a.1 - b.1).abs() < 0.1);
         v
     }
 
@@ -907,12 +1200,7 @@ impl CameraCtl {
     }
 
     /// Arma una sesión nueva. La anterior se cierra sola y sus lectores se liberan después.
-    pub fn configure(
-        &mut self,
-        cfg: &PipelineCfg,
-        jpeg: Option<Arc<dyn JpegSink>>,
-        yuv: Option<Arc<dyn YuvSink>>,
-    ) -> Result<Option<Arc<YuvReader>>, String> {
+    pub fn configure(&mut self, cfg: &PipelineCfg, sinks: &Sinks) -> Result<Option<Arc<YuvReader>>, String> {
         if self.device.is_null() {
             return Err("La cámara no está abierta".into());
         }
@@ -945,8 +1233,8 @@ impl CameraCtl {
             Still::None => None,
             Still::Jpeg(w, h) => {
                 let mut o = Output::reader(w, h, FMT_JPEG, None, 4)?;
-                if let Some(sink) = jpeg {
-                    let ctx = Box::new(JpegCtx(sink));
+                {
+                    let ctx = Box::new(JpegCtx(sinks.jpeg.clone()));
                     let mut l = ffi::AImageReader_ImageListener {
                         context: &*ctx as *const JpegCtx as *mut c_void,
                         onImageAvailable: Some(on_jpeg_image),
@@ -960,8 +1248,8 @@ impl CameraCtl {
             Still::Yuv(w, h) => {
                 let mut o = Output::reader(w, h, FMT_YUV, None, 3)?;
                 let handle = Arc::new(YuvReader { ptr: Mutex::new(o.reader as usize) });
-                if let Some(sink) = yuv {
-                    let ctx = Box::new(YuvCtx(sink));
+                {
+                    let ctx = Box::new(YuvCtx(sinks.yuv.clone()));
                     let mut l = ffi::AImageReader_ImageListener {
                         context: &*ctx as *const YuvCtx as *mut c_void,
                         onImageAvailable: Some(on_yuv_image),
@@ -981,6 +1269,21 @@ impl CameraCtl {
                 Some(outputs.len() - 1)
             }
             _ => None,
+        };
+        let raw_idx = match cfg.raw {
+            Some((w, h)) => {
+                let mut o = Output::reader(w, h, FMT_RAW16, None, 2)?;
+                let ctx = Box::new(RawCtx(sinks.raw.clone()));
+                let mut l = ffi::AImageReader_ImageListener {
+                    context: &*ctx as *const RawCtx as *mut c_void,
+                    onImageAvailable: Some(on_raw_image),
+                };
+                unsafe { ffi::AImageReader_setImageListener(o.reader, &mut l) };
+                o._raw = Some(ctx);
+                outputs.push(o);
+                Some(outputs.len() - 1)
+            }
+            None => None,
         };
 
         let mut container: *mut ffi::ACaptureSessionOutputContainer = null_mut();
@@ -1022,6 +1325,7 @@ impl CameraCtl {
             preview_idx,
             still_idx,
             encoder_idx,
+            raw_idx,
             flags,
             _state_cb: state_cb,
             held: VecDeque::new(),
@@ -1102,6 +1406,9 @@ impl CameraCtl {
                     if let Some(i) = b.still_idx {
                         ffi::ACaptureRequest_addTarget(req, b.outputs[i].target);
                     }
+                    if let (true, Some(i)) = (c.raw, b.raw_idx) {
+                        ffi::ACaptureRequest_addTarget(req, b.outputs[i].target);
+                    }
                 }
                 Purpose::Preview => {}
             }
@@ -1137,10 +1444,16 @@ impl CameraCtl {
                     set_f32(tag!(ACAMERA_LENS_FOCUS_DISTANCE), d.clamp(0.0, info.min_focus));
                 }
                 Af::Single => {
-                    set_u8(tag!(ACAMERA_CONTROL_AF_MODE), val::AF_MODE_AUTO);
+                    // De cerca conviene el modo macro: busca primero en distancias cortas.
+                    let mode = if c.af_macro && info.af_modes.contains(&val::AF_MODE_MACRO) {
+                        val::AF_MODE_MACRO
+                    } else {
+                        val::AF_MODE_AUTO
+                    };
+                    set_u8(tag!(ACAMERA_CONTROL_AF_MODE), mode);
                 }
                 _ => {
-                    let want = if purpose == Purpose::Record || c.fps.is_some() {
+                    let want = if purpose == Purpose::Record || c.video {
                         val::AF_MODE_CONTINUOUS_VIDEO
                     } else {
                         val::AF_MODE_CONTINUOUS_PICTURE
@@ -1220,10 +1533,50 @@ impl CameraCtl {
             set_u8(tag!(ACAMERA_CONTROL_AE_PRECAPTURE_TRIGGER), c.ae_trigger);
         }
 
-        // Balance de blancos
-        let awb = if info.awb_modes.contains(&c.awb) { c.awb } else { val::AWB_MODE_AUTO };
-        set_u8(tag!(ACAMERA_CONTROL_AWB_MODE), awb);
-        set_u8(tag!(ACAMERA_CONTROL_AWB_LOCK), c.awb_lock as u8);
+        // Balance de blancos: propio (Kelvin, bajo el agua) o un modo de la cámara.
+        match &c.wb_manual {
+            Some((gains, transform)) if info.manual_color() => {
+                set_u8(tag!(ACAMERA_CONTROL_AWB_MODE), 0);
+                set_u8(tag!(ACAMERA_COLOR_CORRECTION_MODE), 0); // TRANSFORM_MATRIX
+                unsafe {
+                    ffi::ACaptureRequest_setEntry_float(
+                        req,
+                        tag!(ACAMERA_COLOR_CORRECTION_GAINS),
+                        4,
+                        gains.as_ptr(),
+                    );
+                    let t: Vec<ffi::ACameraMetadata_rational> = transform
+                        .iter()
+                        .map(|(n, d)| ffi::ACameraMetadata_rational { numerator: *n, denominator: *d })
+                        .collect();
+                    ffi::ACaptureRequest_setEntry_rational(
+                        req,
+                        tag!(ACAMERA_COLOR_CORRECTION_TRANSFORM),
+                        9,
+                        t.as_ptr(),
+                    );
+                }
+            }
+            _ => {
+                let awb = if info.awb_modes.contains(&c.awb) { c.awb } else { val::AWB_MODE_AUTO };
+                set_u8(tag!(ACAMERA_CONTROL_AWB_MODE), awb);
+                set_u8(tag!(ACAMERA_CONTROL_AWB_LOCK), c.awb_lock as u8);
+            }
+        }
+
+        // Perfil de color (curva de tono propia).
+        if c.profile != Profile::Normal && info.tonemap_curve && info.tonemap_points >= 16 {
+            let n = (info.tonemap_points as usize).min(64);
+            let curve = crate::color::tone_curve(c.profile, n);
+            set_u8(tag!(ACAMERA_TONEMAP_MODE), 0); // CONTRAST_CURVE
+            for t in [
+                tag!(ACAMERA_TONEMAP_CURVE_RED),
+                tag!(ACAMERA_TONEMAP_CURVE_GREEN),
+                tag!(ACAMERA_TONEMAP_CURVE_BLUE),
+            ] {
+                unsafe { ffi::ACaptureRequest_setEntry_float(req, t, curve.len() as u32, curve.as_ptr()) };
+            }
+        }
 
         // Zoom
         let z = c.zoom.clamp(info.zoom.0, info.zoom.1);

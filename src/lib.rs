@@ -3,6 +3,8 @@
 //! Los módulos de procesamiento (`imaging`, `exif`, `settings`, `version`) no dependen de Android
 //! y se prueban en la PC con `cargo test`. El resto solo existe al compilar para Android.
 
+pub mod color;
+pub mod dng;
 pub mod exif;
 pub mod imaging;
 pub mod settings;
@@ -20,6 +22,8 @@ mod camera;
 mod gfx;
 #[cfg(target_os = "android")]
 mod input;
+#[cfg(target_os = "android")]
+mod logbuf;
 #[cfg(target_os = "android")]
 mod recorder;
 #[cfg(target_os = "android")]

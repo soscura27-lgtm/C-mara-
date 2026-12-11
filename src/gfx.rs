@@ -41,6 +41,7 @@ pub struct PreviewStyle {
     pub mt: [f32; 3],
     pub peaking: bool,
     pub zebra: bool,
+    pub peak_color: [f32; 3],
 }
 
 const VS: &str = r#"#version 100
@@ -63,19 +64,21 @@ uniform samplerExternalOES u_tex;
 uniform vec2 u_texel;
 uniform float u_peaking;
 uniform float u_zebra;
+uniform vec3 u_peak_color;
 varying highp vec2 v_st;
 float luma(vec3 c) { return dot(c, vec3(0.299, 0.587, 0.114)); }
+float lt(vec2 o) { return luma(texture2D(u_tex, v_st + o * u_texel).rgb); }
 void main() {
     vec3 c = texture2D(u_tex, v_st).rgb;
     if (u_peaking > 0.5) {
-        float l = luma(c);
-        float n = luma(texture2D(u_tex, v_st + vec2(0.0, u_texel.y)).rgb);
-        float s = luma(texture2D(u_tex, v_st - vec2(0.0, u_texel.y)).rgb);
-        float e = luma(texture2D(u_tex, v_st + vec2(u_texel.x, 0.0)).rgb);
-        float w = luma(texture2D(u_tex, v_st - vec2(u_texel.x, 0.0)).rgb);
-        float lap = abs(4.0 * l - n - s - e - w);
-        float edge = smoothstep(0.09, 0.20, lap);
-        c = mix(c, vec3(1.0, 0.18, 0.15), edge);
+        // Sobel 3x3: marca los bordes nítidos (lo que está en foco).
+        float tl = lt(vec2(-1.0, -1.0)); float t = lt(vec2(0.0, -1.0)); float tr = lt(vec2(1.0, -1.0));
+        float l = lt(vec2(-1.0, 0.0));                                   float r = lt(vec2(1.0, 0.0));
+        float bl = lt(vec2(-1.0, 1.0));  float b = lt(vec2(0.0, 1.0));  float br = lt(vec2(1.0, 1.0));
+        float gx = (tr + 2.0 * r + br) - (tl + 2.0 * l + bl);
+        float gy = (bl + 2.0 * b + br) - (tl + 2.0 * t + tr);
+        float edge = smoothstep(0.30, 0.60, length(vec2(gx, gy)));
+        c = mix(c, u_peak_color, edge * 0.9);
     }
     if (u_zebra > 0.5 && luma(c) > 0.96) {
         float st = mod(gl_FragCoord.x + gl_FragCoord.y, 18.0);
@@ -103,6 +106,7 @@ pub struct Gfx {
     u_peaking: Option<glow::UniformLocation>,
     u_zebra: Option<glow::UniformLocation>,
     u_tex: Option<glow::UniformLocation>,
+    u_peak_color: Option<glow::UniformLocation>,
     cache: Vec<Cached>,
     cache_gen: u64,
     frame: u64,
@@ -206,8 +210,8 @@ impl Gfx {
             (prog, vao, vbo, fbo, fbo_tex)
         };
         let u = |n: &str| unsafe { gl.get_uniform_location(prog, n) };
-        let (u_ms, u_mt, u_texel, u_peaking, u_zebra, u_tex) =
-            (u("u_ms"), u("u_mt"), u("u_texel"), u("u_peaking"), u("u_zebra"), u("u_tex"));
+        let (u_ms, u_mt, u_texel, u_peaking, u_zebra, u_tex, u_peak_color) =
+            (u("u_ms"), u("u_mt"), u("u_texel"), u("u_peaking"), u("u_zebra"), u("u_tex"), u("u_peak_color"));
 
         let mut g = Gfx {
             egl,
@@ -227,6 +231,7 @@ impl Gfx {
             u_peaking,
             u_zebra,
             u_tex,
+            u_peak_color,
             cache: Vec::new(),
             cache_gen: 0,
             frame: 0,
@@ -433,6 +438,8 @@ impl Gfx {
             gl.uniform_2_f32(self.u_texel.as_ref(), 1.0 / buf.w.max(1) as f32, 1.0 / buf.h.max(1) as f32);
             gl.uniform_1_f32(self.u_peaking.as_ref(), if style.peaking && !plain { 1.0 } else { 0.0 });
             gl.uniform_1_f32(self.u_zebra.as_ref(), if style.zebra && !plain { 1.0 } else { 0.0 });
+            let pc = style.peak_color;
+            gl.uniform_3_f32(self.u_peak_color.as_ref(), pc[0], pc[1], pc[2]);
             gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
             gl.bind_texture(TEXTURE_EXTERNAL_OES, None);
             gl.bind_vertex_array(None);
@@ -445,6 +452,25 @@ impl Gfx {
     pub fn draw_preview(&mut self, buf: &PreviewBuf, style: &PreviewStyle) -> bool {
         let size = self.size;
         self.draw_quad(buf, style.rect, size, style, false)
+    }
+
+    /// Lupa: dibuja ampliada la zona de la vista previa con centro `c` (0..1) y medio tamaño
+    /// `half` (en fracción de la vista previa) dentro del rectángulo `dst` (píxeles).
+    pub fn draw_loupe(
+        &mut self,
+        buf: &PreviewBuf,
+        style: &PreviewStyle,
+        dst: [f32; 4],
+        c: (f32, f32),
+        half: (f32, f32),
+    ) {
+        // u = (c.x - half.x) + 2 * half.x * u' ; igual para v. Se compone con la transformación.
+        let (ax, bx) = (2.0 * half.0, c.0 - half.0);
+        let (ay, by) = (2.0 * half.1, c.1 - half.1);
+        let m = |r: [f32; 3]| [r[0] * ax, r[1] * ay, r[0] * bx + r[1] * by + r[2]];
+        let zoomed = PreviewStyle { rect: dst, ms: m(style.ms), mt: m(style.mt), ..*style };
+        let size = self.size;
+        self.draw_quad(buf, dst, size, &zoomed, false);
     }
 
     /// Dibuja la vista previa en pequeño y regresa los píxeles RGBA (de arriba hacia abajo).

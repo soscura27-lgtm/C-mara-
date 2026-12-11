@@ -35,6 +35,8 @@ pub struct RecordCfg {
     pub timelapse_factor: u16,
     pub orientation: i32,
     pub clock_boottime: bool,
+    /// 0 normal, 1 alta, 2 máxima.
+    pub quality: u8,
 }
 
 /// Reloj del sistema en la misma base que las marcas de tiempo de la cámara.
@@ -52,6 +54,8 @@ pub struct RecCtl {
     pauses: Mutex<Vec<(i64, i64)>>,
     pub bytes: AtomicU64,
     pub frames: AtomicU64,
+    /// Nivel del micrófono (0..1000) para el medidor.
+    pub level: std::sync::atomic::AtomicU32,
 }
 
 impl RecCtl {
@@ -109,7 +113,12 @@ fn bitrate(cfg: &RecordCfg, hevc: bool) -> i32 {
     };
     let fps_k = if cfg.fps >= 60 { 1.5 } else { 1.0 };
     let codec_k = if hevc { 0.65 } else { 1.0 };
-    (base * fps_k * codec_k) as i32
+    let quality_k: f64 = match cfg.quality {
+        1 => 1.6,
+        2 => 2.4,
+        _ => 1.0,
+    };
+    (base * fps_k * codec_k * quality_k).min(150_000_000.0) as i32
 }
 
 /// Crea y configura el codificador de video con entrada por superficie.
@@ -531,6 +540,13 @@ impl Run {
                             now.tv_sec * 1_000_000_000 + now.tv_nsec - n as i64 * 1_000_000_000 / rate
                         };
                         frames_read += n as i64;
+                        let peak =
+                            read_buf[..n as usize * ch].iter().map(|v| v.unsigned_abs()).max().unwrap_or(0);
+                        let lvl = (peak as u32 * 1000 / 32768).min(1000);
+                        let old = self.ctl.level.load(Ordering::Relaxed);
+                        // Sube rápido, baja despacio (como un vúmetro).
+                        let new = if lvl > old { lvl } else { old.saturating_sub(25).max(lvl) };
+                        self.ctl.level.store(new, Ordering::Relaxed);
                         let (_, in_pause) = self.ctl.pause_offset(ts);
                         if !in_pause && !self.ctl.paused.load(Ordering::Acquire) {
                             pcm.push_back((ts, read_buf[..n as usize * ch].to_vec()));
