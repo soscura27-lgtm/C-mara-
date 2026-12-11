@@ -2,6 +2,14 @@
 
 Cada versión nueva va arriba. La app muestra estas notas en Ajustes ▸ Actualizaciones.
 
+## 1.3.1
+- Estabilizador rehecho: ahora mide en la imagen cuánto se mueve todo en cada cuadro. De cerca (insectos), casi todo el temblor es mover el celular de lado, y eso el giroscopio no lo ve; el giroscopio queda para el giro y para cuando la imagen no tiene textura.
+- Graba en 4K por dentro cuando el video es 1080p: el zoom se hace en la GPU y el sobrante es margen para corregir sin perder detalle.
+- Súper estable es ahora el estabilizador por defecto.
+- Aviso «📏 Muy cerca» cuando estás más cerca de lo que la lente puede enfocar, con la distancia mínima y qué hacer.
+- De cerca (Insectos, Macro), el enfoque continuo del video reacciona más rápido.
+- Tutorial: tema nuevo «Si de muy cerca se ve borroso».
+
 ## 1.3.0
 - Tutorial de todas las funciones (botón ❓ abajo a la derecha y en Ajustes): 59 temas, despacio y paso a paso; cada paso aparece cuando tú quieres.
 - En cada tema, «😕 No entendí» da una segunda explicación más fácil, con un ejemplo de todos los días.

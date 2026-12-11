@@ -11,6 +11,7 @@ pub mod settings;
 pub mod stab;
 pub mod tutorial;
 pub mod version;
+pub mod vstab;
 
 #[cfg(target_os = "android")]
 mod android;

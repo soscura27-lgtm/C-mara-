@@ -212,6 +212,20 @@ pub static TOPICS: &[Topic] = &[
         Try::Photo
     ),
     topic!(
+        "muy_cerca",
+        Basics,
+        "📏",
+        "Si de muy cerca se ve borroso",
+        "Cada lente solo enfoca desde cierta distancia. Más cerca que eso, nada sale nítido.",
+        [
+            "Si sale «📏 Muy cerca», aléjate un poco (unos dedos).",
+            "Usa el zoom (2× o 5×) para que el insecto se vea grande desde ahí.",
+            "Si aparece 🔬, esa lente sí enfoca muy de cerca (a unos 4 cm).",
+        ],
+        "Es como leer un papel pegado a los ojos: no se puede. Aléjalo un poco y usa el zoom para verlo grande.",
+        Try::Scene(Scene::Insects)
+    ),
+    topic!(
         "bloquear",
         Basics,
         "🔒",
@@ -561,7 +575,7 @@ pub static TOPICS: &[Topic] = &[
             "En VIDEO, toca ✋ arriba.",
             "La letra dice el modo: no (apagado), E (estándar), S (súper estable), F (fijo).",
             "S se ve muy suave. F deja la imagen quieta, como si usaras un trípode.",
-            "Con S y F la imagen se ve un poco más cerca: usa la orilla para corregir.",
+            "S y F miran la imagen y el giroscopio; la imagen se ve un poco más cerca.",
         ],
         "Es como si un brazo de robot sostuviera el celular sin temblar.",
         Try::Video

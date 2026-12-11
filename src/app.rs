@@ -16,10 +16,11 @@ use crate::input::TouchInput;
 use crate::recorder::{RecordCfg, Recorder};
 use crate::sensors::Sensors;
 use crate::settings::{Capture, Flash, PhotoRes, Scene, Settings, StabMode, VideoKind};
-use crate::stab::{self, CamGeom, Stabilizer, Style};
+use crate::stab::{self, CamGeom};
 use crate::stacker::{StackJob, StackMode, StackWorker};
 use crate::storage::{JpegReceiver, RawReceiver, Saver, Stamp};
 use crate::update::{UpdState, Updater};
+use crate::vstab::{self, Motion, PathStab, PhaseCorr};
 use android_activity::input::{InputEvent, KeyAction, KeyEvent, Keycode};
 use android_activity::ndk::native_window::NativeWindow;
 use android_activity::{AndroidApp, InputStatus, MainEvent, PollEvent, WindowManagerFlags};
@@ -123,6 +124,8 @@ pub struct HoldState {
 }
 
 const HOLD_MAX: u32 = 60;
+/// Ancho de la imagen chica con la que se mide el movimiento (potencia de 2).
+const STAB_W: usize = 256;
 const FOCUS_STACK_FRAMES: usize = 8;
 
 #[derive(Clone, Copy, Debug)]
@@ -342,6 +345,8 @@ pub struct App {
     pub hold_requested: bool,
     /// Cuándo mostrar la explicación del contorno de enfoque.
     pub legend_at: Option<Instant>,
+    /// Desde cuándo la lente está en su punto más cercano sin poder enfocar (demasiado cerca).
+    pub too_close_since: Option<Instant>,
     /// Escena que ya se desplazó a la vista en la fila de escenas.
     pub scene_scrolled: Option<Scene>,
     /// Barrido de enfoque antes del disparo (el pedido continuo usa enfoque normal).
@@ -349,7 +354,10 @@ pub struct App {
     /// Barra de enfoque manual visible.
     pub mf_panel: bool,
     /// Estabilizador propio (giroscopio) y su última corrección (homografía de la vista).
-    stabilizer: Stabilizer,
+    /// Estabilizador: medición por imagen, camino suave y el cuadro anterior (instante y orientación).
+    pcorr: PhaseCorr,
+    path: PathStab,
+    stab_prev: Option<(i64, Option<stab::Quat>)>,
     pub stab_h: Option<[f32; 9]>,
     /// El estabilizador propio no se pudo usar en este celular: se usa el de la cámara.
     pub eis_fallback: bool,
@@ -445,9 +453,12 @@ impl App {
             hold_requested: false,
             legend_at: Some(Instant::now()),
             scene_scrolled: None,
+            too_close_since: None,
             af_scan: false,
             mf_panel: false,
-            stabilizer: Stabilizer::default(),
+            pcorr: PhaseCorr::new(STAB_W, 128),
+            path: PathStab::default(),
+            stab_prev: None,
             stab_h: None,
             eis_fallback: false,
             uw_gains: None,
@@ -707,15 +718,21 @@ impl App {
                 PipeKey { cam, preview, still, encoder: false, raw }
             }
             Capture::Video if self.eis_active(info) => {
-                // Estabilizador propio: la cámara entrega cuadros del tamaño del video a la GPU, que
-                // los corrige y los manda a la pantalla y al codificador.
-                PipeKey {
-                    cam,
-                    preview: self.record_size(info),
-                    still: Still::None,
-                    encoder: false,
-                    raw: None,
-                }
+                // Estabilizador propio: la cámara entrega cuadros a la GPU, que los corrige y los manda
+                // a la pantalla y al codificador. Si se puede, en 4K para grabar 1080p: el sobrante
+                // sirve de margen para corregir (y de zoom sin perder detalle).
+                let rec = self.record_size(info);
+                let fps = self.record_fps(info);
+                let big = (3840, 2160);
+                let preview = if rec.0 < big.0
+                    && info.sizes(camera::FMT_PRIVATE).contains(&big)
+                    && info.supports_fps(big.0, big.1, fps)
+                {
+                    big
+                } else {
+                    rec
+                };
+                PipeKey { cam, preview, still: Still::None, encoder: false, raw: None }
             }
             Capture::Video => {
                 let preview = info
@@ -793,7 +810,7 @@ impl App {
                 Ok(y) => {
                     self.yuv = y;
                     self.configured = Some(key);
-                    self.stabilizer.reset();
+                    self.reset_stab();
                     self.stab_h = None;
                     self.applied = None;
                     self.cam_status = None;
@@ -980,20 +997,127 @@ impl App {
         t
     }
 
-    /// Corrección del estabilizador para un cuadro (o solo el recorte si aún no hay datos).
-    fn stab_matrix(&mut self, info: &CamInfo, buf: &PreviewBuf) -> [f32; 9] {
-        let style = if self.settings.stab == StabMode::Locked { Style::Locked } else { Style::Smooth };
-        let geom = self.cam_geom(info, buf.w, buf.h);
-        let t = self.frame_mid_time(info, buf.ts);
-        let h = match self.sensors.motion.gyro.lock() {
-            Ok(log) => self.stabilizer.frame(&log, t, &geom, style),
-            Err(_) => None,
+    /// ¿Estás más cerca de lo que la lente puede enfocar? (la lente se queda en su punto más cercano
+    /// y la cámara no logra enfocar).
+    fn check_too_close(&mut self) {
+        let close = match self.info() {
+            Some(i) if i.has_autofocus() && i.min_focus > 0.0 && !i.is_front() && self.mf.is_none() => {
+                let live = self.live();
+                live.focus_dist >= i.min_focus * 0.9
+                    && matches!(
+                        live.af_state,
+                        val::AF_STATE_PASSIVE_UNFOCUSED
+                            | val::AF_STATE_NOT_FOCUSED_LOCKED
+                            | val::AF_STATE_PASSIVE_SCAN
+                            | val::AF_STATE_ACTIVE_SCAN
+                    )
+            }
+            _ => false,
         };
-        h.unwrap_or_else(|| {
-            let ic = 1.0 / style.crop() as f32;
-            let o = (1.0 - ic) / 2.0;
-            [ic, 0.0, o, 0.0, ic, o, 0.0, 0.0, 1.0]
-        })
+        if close {
+            self.too_close_since.get_or_insert_with(Instant::now);
+        } else {
+            self.too_close_since = None;
+        }
+    }
+
+    /// Mensaje de "muy cerca" si lleva un momento así.
+    pub fn too_close_msg(&self) -> Option<String> {
+        let since = self.too_close_since?;
+        if since.elapsed() < Duration::from_millis(700) {
+            return None;
+        }
+        let info = self.info()?;
+        let cm = (100.0 / info.min_focus).round().max(1.0);
+        let macro_lens = self
+            .main_index()
+            .and_then(|m| self.cam.as_ref().map(|c| c.lens_options(m).iter().any(|l| l.2 == "Macro")))
+            .unwrap_or(false);
+        Some(format!(
+            "📏 Muy cerca: la cámara enfoca desde unos {cm} cm. Aléjate un poco y usa el zoom (2×, 5×) para verlo grande{}.",
+            if macro_lens { ", o toca 🔬" } else { "" }
+        ))
+    }
+
+    fn reset_stab(&mut self) {
+        self.pcorr.reset();
+        self.path.reset();
+        self.stab_prev = None;
+    }
+
+    /// Zoom del estabilizador propio: (zoom que se le pide a la cámara, zoom que hace la GPU).
+    /// Con un cuadro más grande que el video (4K para grabar 1080p), parte del zoom se hace en la
+    /// GPU y ese sobrante es margen para corregir el temblor sin perder detalle.
+    pub fn eis_zoom_split(&self, info: &CamInfo) -> (f32, f32) {
+        let z = self.zoom;
+        if !self.eis_active(info) || z < 1.0 {
+            return (z, 1.0);
+        }
+        let headroom = match self.configured {
+            Some(k) if k.preview.0 > 0 => {
+                let (rw, _) = self.record_size(info);
+                (k.preview.0 as f32 / rw.max(1) as f32).clamp(1.0, 2.0)
+            }
+            _ => 1.0,
+        };
+        let digital = z.min(headroom).max(1.0);
+        (z / digital, digital)
+    }
+
+    /// Corrección del estabilizador para un cuadro: el desplazamiento sale de la imagen (de cerca
+    /// es casi todo moverse de lado, que el giroscopio no ve) y el giro, del giroscopio. Sin
+    /// textura en la imagen, el desplazamiento también sale del giroscopio.
+    fn stab_matrix(&mut self, info: &CamInfo, buf: &PreviewBuf) -> [f32; 9] {
+        let mode =
+            if self.settings.stab == StabMode::Locked { vstab::Mode::Locked } else { vstab::Mode::Smooth };
+        let (hal_zoom, digital) = self.eis_zoom_split(info);
+        let crop = digital as f64 * mode.crop();
+        let (w, h) = (buf.w.max(1) as f64, buf.h.max(1) as f64);
+        // Imagen chica del cuadro tal cual (sin girar ni recortar) para medir el movimiento.
+        let sh = ((STAB_W as f64 * h / w).round() as usize).max(128);
+        let raw = PreviewStyle {
+            rect: [0.0; 4],
+            ms: [1.0, 0.0, 0.0],
+            mt: [0.0, 1.0, 0.0],
+            mw: [0.0, 0.0, 1.0],
+            peaking: false,
+            zebra: false,
+            peak_color: [0.0; 3],
+            noise: 0.0,
+        };
+        let small = self.gfx.as_mut().and_then(|g| g.read_small(buf, &raw, STAB_W as i32, sh as i32));
+        let measured = small.and_then(|px| {
+            let luma: Vec<f32> = px
+                .chunks_exact(4)
+                .map(|p| 0.299 * p[0] as f32 + 0.587 * p[1] as f32 + 0.114 * p[2] as f32)
+                .collect();
+            self.pcorr.push(&luma, STAB_W, sh)
+        });
+        // Giroscopio: orientación de este cuadro y movimiento desde el anterior.
+        let t = self.frame_mid_time(info, buf.ts);
+        let q = self.sensors.motion.gyro.lock().ok().and_then(|log| log.at(t));
+        let mut geom = self.cam_geom(info, buf.w, buf.h);
+        geom.f *= hal_zoom.max(1.0) as f64 / self.zoom.max(1.0) as f64;
+        let (dt, gyro) = match self.stab_prev {
+            Some((t0, q0)) if t > t0 => {
+                let g = match (q0, q) {
+                    (Some(a), Some(b)) => Some(vstab::gyro_motion(&geom, a, b)),
+                    _ => None,
+                };
+                ((t - t0) as f64 * 1e-9, g)
+            }
+            _ => (0.0, None),
+        };
+        self.stab_prev = Some((t, q));
+        let scale = w / STAB_W as f64;
+        let motion = match (measured, gyro) {
+            (Some((dx, dy, conf)), g) if conf >= 0.12 => {
+                Motion { dx: dx * scale, dy: dy * scale, rot: g.map(|g| g.rot).unwrap_or(0.0) }
+            }
+            (_, Some(g)) => g,
+            _ => Motion::default(),
+        };
+        self.path.update_crop(motion, dt, w, h, mode, crop)
     }
 
     /// Ajustes de la cámara según escena, toques y ajustes del usuario.
@@ -1002,7 +1126,7 @@ impl App {
         let video = s.capture == Capture::Video;
         let mut c = Controls {
             preview_aspect: if video { 16.0 / 9.0 } else { self.photo_aspect() },
-            zoom: self.zoom,
+            zoom: self.eis_zoom_split(info).0,
             ev: self.ev,
             vstab: self.camera_vstab(info),
             ois: !self.eis_active(info),
@@ -1814,7 +1938,18 @@ impl App {
         if self.hold.is_some() || matches!(self.shot, Shot::Prepare { .. } | Shot::Stacking { .. }) {
             return;
         }
-        let stream = camera::screen_to_stream(u, v, info.orientation, info.is_front());
+        let mut stream = camera::screen_to_stream(u, v, info.orientation, info.is_front());
+        // Con el estabilizador propio, la pantalla muestra un recorte corregido del cuadro.
+        if let Some(h) = self.stab_h {
+            let p = [
+                h[0] * stream.0 + h[1] * stream.1 + h[2],
+                h[3] * stream.0 + h[4] * stream.1 + h[5],
+                h[6] * stream.0 + h[7] * stream.1 + h[8],
+            ];
+            if p[2].abs() > 1e-6 {
+                stream = ((p[0] / p[2]).clamp(0.0, 1.0), (p[1] / p[2]).clamp(0.0, 1.0));
+            }
+        }
         let trig0 = self.live().af_triggers;
         self.focus = Some(Focus { uv: (u, v), stream, at: Instant::now(), locked, trig0 });
         if self.mf.take().is_some() {
@@ -1891,7 +2026,7 @@ impl App {
                 }
                 self.rec = Some(r);
                 self.rec_finishing = false;
-                self.stabilizer.reset();
+                self.reset_stab();
                 if !self.eis_active(&info) {
                     self.configured = None; // la sesión necesita la superficie del codificador
                 }
@@ -2319,14 +2454,15 @@ impl App {
                                 m.label()
                             ),
                             StabMode::Super => {
-                                "Súper estable: giroscopio, recorte 1.2× y movimiento suave".to_string()
+                                "Súper estable: mide el movimiento en la imagen y con el giroscopio"
+                                    .to_string()
                             }
                             StabMode::Locked => {
-                                "Fijo: la toma se queda quieta como en trípode (recorte 1.35×)".to_string()
+                                "Fijo: la toma se queda quieta como en un trípode".to_string()
                             }
                         };
                         self.toast(msg);
-                        self.stabilizer.reset();
+                        self.reset_stab();
                         self.applied = None;
                         self.save_settings();
                     }
@@ -2899,6 +3035,7 @@ impl App {
         self.pull_frames();
         self.drain_events();
         self.update_shot();
+        self.check_too_close();
         if self.hold.is_some()
             && let Some(info) = self.info().cloned()
         {

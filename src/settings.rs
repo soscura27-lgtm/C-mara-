@@ -217,9 +217,9 @@ pub enum StabMode {
     /// El de la cámara (EIS + OIS), también en la vista previa si el celular lo permite.
     #[default]
     Standard,
-    /// Propio con giroscopio: más recorte y movimiento muy suave.
+    /// Propio: mide el movimiento en la imagen y con el giroscopio; movimiento muy suave.
     Super,
-    /// Propio con giroscopio: trípode virtual, la toma se queda fija.
+    /// Propio: trípode virtual, la toma se queda fija.
     Locked,
 }
 
@@ -298,6 +298,10 @@ pub struct Settings {
     pub stabilization: bool,
     /// Modo del estabilizador de video.
     pub stab: StabMode,
+    /// Ya se pasó al estabilizador nuevo (Súper estable por defecto desde la 1.3.1). En archivos
+    /// viejos no existe: vale `false` para hacer el cambio una vez.
+    #[serde(default)]
+    pub stab_v2: bool,
     /// Fotos: esperar a que el pulso esté quieto antes de disparar.
     pub steady_shot: bool,
     /// Fotos: estabilizar también la vista previa (la que da la cámara).
@@ -356,7 +360,8 @@ impl Default for Settings {
             video_fps: 30,
             hevc: false,
             stabilization: true,
-            stab: StabMode::Standard,
+            stab: StabMode::Super,
+            stab_v2: true,
             steady_shot: true,
             stab_photo_preview: false,
             audio: true,
@@ -438,6 +443,14 @@ impl Settings {
         }
         self.interval_count = self.interval_count.clamp(2, 999);
         self.video_quality = self.video_quality.min(2);
+        // El estabilizador propio ahora también mide la imagen y funciona mucho mejor: quien tenía
+        // el estándar (el de antes por defecto) pasa a Súper estable una vez.
+        if !self.stab_v2 {
+            if self.stab == StabMode::Standard {
+                self.stab = StabMode::Super;
+            }
+            self.stab_v2 = true;
+        }
         // Ajustes de versiones viejas: "estabilización" apagada = estabilizador apagado.
         if !self.stabilization {
             self.stab = StabMode::Off;
@@ -468,6 +481,14 @@ mod tests {
         assert_eq!(l.jpeg_quality, 60);
         assert_eq!(l.video_fps, 30);
         assert!(l.auto_update);
+        // Versión vieja con el estabilizador estándar: pasa a Súper estable una sola vez.
+        std::fs::write(&path, r#"{"stab":"Standard"}"#).unwrap();
+        let l = Settings::load(&path);
+        assert_eq!(l.stab, StabMode::Super);
+        assert!(l.stab_v2);
+        l.save(&path).unwrap();
+        std::fs::write(&path, r#"{"stab":"Standard","stab_v2":true}"#).unwrap();
+        assert_eq!(Settings::load(&path).stab, StabMode::Standard);
         // Archivo dañado: valores por defecto.
         std::fs::write(&path, "{no es json").unwrap();
         assert_eq!(Settings::load(&path).scene, Scene::Auto);

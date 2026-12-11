@@ -55,6 +55,7 @@ pub mod val {
     pub const AF_STATE_ACTIVE_SCAN: u8 = 3;
     pub const AF_STATE_FOCUSED_LOCKED: u8 = 4;
     pub const AF_STATE_NOT_FOCUSED_LOCKED: u8 = 5;
+    pub const AF_STATE_PASSIVE_UNFOCUSED: u8 = 6;
     pub const LENS_FACING_FRONT: u8 = 0;
     pub const LENS_FACING_BACK: u8 = 1;
     pub const NR_FAST: u8 = 1;
@@ -1469,7 +1470,9 @@ impl CameraCtl {
                     set_u8(tag!(ACAMERA_CONTROL_AF_MODE), mode);
                 }
                 _ => {
-                    let want = if purpose == Purpose::Record || c.video {
+                    // De cerca (insectos, macro), el continuo de fotos reacciona más rápido que el de
+                    // video, que es lento a propósito para que no "brinque".
+                    let want = if (purpose == Purpose::Record || c.video) && !c.af_macro {
                         val::AF_MODE_CONTINUOUS_VIDEO
                     } else {
                         val::AF_MODE_CONTINUOUS_PICTURE

@@ -361,6 +361,16 @@ fn camera_screen(app: &mut App, ctx: &egui::Context) {
             ctx.request_repaint_after(Duration::from_millis(500));
         }
 
+        // --- Demasiado cerca para enfocar
+        if let Some(msg) = app.too_close_msg() {
+            let galley = painter.layout(msg, FontId::proportional(15.0), Color32::WHITE, pr.width() - 60.0);
+            let c = pos2(pr.center().x, pr.center().y + 70.0);
+            let bg = Rect::from_center_size(c, galley.size() + vec2(24.0, 16.0));
+            painter.rect_filled(bg, 12.0, Color32::from_rgba_premultiplied(120, 40, 20, 220));
+            painter.galley(bg.min + vec2(12.0, 8.0), galley, Color32::WHITE);
+            ctx.request_repaint_after(Duration::from_millis(300));
+        }
+
         // --- Pista de escena / sugerencia
         let hint = app.settings.scene.hint(app.settings.capture);
         if let Some(t) = app.hint_at
@@ -1919,10 +1929,10 @@ fn settings_screen(app: &mut App, ctx: &egui::Context) {
             });
             notes_small(
                 ui,
-                "Estándar: el de la cámara (también en la vista previa si tu celular lo permite). Súper estable: \
-                 usa el giroscopio 200 veces por segundo y corrige cada cuadro, con un recorte de 1.2×. Fijo: \
-                 como un trípode, la toma no se mueve mientras alcance el recorte (1.35×). Los dos últimos solo \
-                 con la cámara trasera y no en cámara lenta.",
+                "Estándar: el de la cámara. Súper estable: mide cuánto se mueve la imagen en cada cuadro \
+                 (de cerca, casi todo el temblor es mover el celular de lado) y el giro con el giroscopio, y \
+                 corrige cada cuadro; graba en 4K por dentro para tener margen sin perder detalle. Fijo: como \
+                 un trípode. Los dos últimos solo con la cámara trasera y no en cámara lenta.",
             );
             ui.checkbox(&mut s.steady_shot, "Fotos: disparo estable (espera a que el pulso se quede quieto)");
             ui.checkbox(&mut s.stab_photo_preview, "Fotos: vista previa estabilizada por la cámara");
