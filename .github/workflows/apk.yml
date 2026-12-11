@@ -1,0 +1,57 @@
+# Compila el APK en cada push a main. Si la versión de Cargo.toml es nueva, publica una
+# versión (release) con el APK: de ahí la app descarga sus actualizaciones.
+name: APK
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: apk-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Rust para Android
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Pruebas del procesamiento de imagen
+        run: cargo test --release
+
+      - name: Compilar APK
+        run: bash scripts/build-apk.sh
+
+      - name: Guardar APK como artefacto
+        uses: actions/upload-artifact@v6
+        with:
+          name: Lente-apk
+          path: build/Lente-*.apk
+          retention-days: 30
+
+      - name: Publicar versión nueva
+        if: github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          V="$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)"
+          if gh release view "v$V" >/dev/null 2>&1; then
+            echo "La versión v$V ya existe: se reemplaza su APK con esta compilación."
+            gh release upload "v$V" "build/Lente-$V.apk" --clobber
+            exit 0
+          fi
+          awk -v v="$V" '/^## /{p = ($2 == v)} p' CHANGELOG.md | tail -n +2 > notas.md
+          [ -s notas.md ] || echo "Lente $V" > notas.md
+          gh release create "v$V" "build/Lente-$V.apk" \
+            --title "Lente $V" --notes-file notas.md --target "$GITHUB_SHA"
