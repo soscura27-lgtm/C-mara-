@@ -482,6 +482,81 @@ pub fn sound_play(kind: Sound) {
     });
 }
 
+// ---------------------------------------------------------------- Voz (leer el tutorial)
+
+static TTS: Mutex<Option<GlobalRef>> = Mutex::new(None);
+
+/// Prepara la voz del sistema (se crea en el hilo principal de Java; tarda un poco en estar lista).
+pub fn tts_init(app: &AndroidApp) {
+    if TTS.lock().map(|t| t.is_some()).unwrap_or(true) {
+        return;
+    }
+    app.run_on_java_main_thread(Box::new(|| {
+        let r = with_env(|env, act| {
+            let t = env.new_object(
+                "android/speech/tts/TextToSpeech",
+                "(Landroid/content/Context;Landroid/speech/tts/TextToSpeech$OnInitListener;)V",
+                &[JValue::Object(act), JValue::Object(&JObject::null())],
+            )?;
+            env.new_global_ref(&t)
+        });
+        match r {
+            Ok(g) => {
+                if let Ok(mut slot) = TTS.lock() {
+                    *slot = Some(g);
+                }
+            }
+            Err(e) => log::warn!("Voz no disponible: {e}"),
+        }
+    }));
+}
+
+/// Lee el texto en voz alta, despacio y en español. `false` si la voz aún no está lista.
+pub fn tts_speak(text: &str) -> bool {
+    let Some(t) = TTS.lock().ok().and_then(|g| g.clone()) else { return false };
+    with_env(|env, _| {
+        let lang = jstr(env, "es")?;
+        let country = jstr(env, "MX")?;
+        let loc = env.new_object(
+            "java/util/Locale",
+            "(Ljava/lang/String;Ljava/lang/String;)V",
+            &[JValue::Object(&lang), JValue::Object(&country)],
+        )?;
+        let _ =
+            env.call_method(t.as_obj(), "setLanguage", "(Ljava/util/Locale;)I", &[JValue::Object(&loc)])?;
+        // Un poco más lento que lo normal: más fácil de seguir.
+        env.call_method(t.as_obj(), "setSpeechRate", "(F)I", &[JValue::Float(0.82)])?;
+        let s = jstr(env, text)?;
+        let id = jstr(env, "tutorial")?;
+        let r = env
+            .call_method(
+                t.as_obj(),
+                "speak",
+                "(Ljava/lang/CharSequence;ILandroid/os/Bundle;Ljava/lang/String;)I",
+                &[JValue::Object(&s), JValue::Int(0), JValue::Object(&JObject::null()), JValue::Object(&id)],
+            )?
+            .i()?;
+        Ok(r == 0)
+    })
+    .unwrap_or(false)
+}
+
+pub fn tts_stop() {
+    let Some(t) = TTS.lock().ok().and_then(|g| g.clone()) else { return };
+    let _ = with_env(|env, _| {
+        env.call_method(t.as_obj(), "stop", "()I", &[])?;
+        Ok(())
+    });
+}
+
+pub fn tts_shutdown() {
+    let Some(t) = TTS.lock().ok().and_then(|mut g| g.take()) else { return };
+    let _ = with_env(|env, _| {
+        env.call_method(t.as_obj(), "shutdown", "()V", &[])?;
+        Ok(())
+    });
+}
+
 // ---------------------------------------------------------------- Red y actualizaciones
 
 /// GET HTTP(S) con HttpURLConnection. Regresa (código, cuerpo).

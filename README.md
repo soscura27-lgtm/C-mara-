@@ -29,6 +29,9 @@ barra de exposición, cuadrícula, nivel del horizonte, histograma, cebra, suger
 escena, botones de volumen como disparador, video 720p/1080p/4K a 30/60 cps en H.264 o HEVC con
 estabilización, pausa, timelapse (×5 a ×120) y cámara lenta ×2.
 
+Tutorial dentro de la app (botón ❓): cada función explicada despacio, con «No entendí» para una
+segunda explicación más fácil y lectura en voz alta. Dejar el dedo sobre un botón abre su ayuda.
+
 Fotos y videos se guardan en **DCIM/Lente**.
 
 ## Actualizaciones automáticas
@@ -60,6 +63,7 @@ cargo test --release             # pruebas del apilado, EXIF y versiones (en la 
 - `src/color.rs` — balance en Kelvin con las matrices del sensor y curvas de perfil (con pruebas).
 - `src/dng.rs` — escritor de RAW DNG (con pruebas).
 - `src/logbuf.rs` — registro en memoria para la pantalla de diagnóstico.
+- `src/tutorial.rs` — tutorial: cada función explicada en pasos cortos y con una segunda explicación más fácil (con pruebas).
 - `src/stab.rs` — estabilizador con giroscopio: integración, cámara virtual suave y homografía (con pruebas).
 - `src/stacker.rs` — hilo que junta las tomas YUV y comprime a JPEG con el codificador del sistema.
 - `src/recorder.rs` — video: MediaCodec + AAudio + AMediaMuxer, pausa, timelapse, cámara lenta.

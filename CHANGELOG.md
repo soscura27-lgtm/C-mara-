@@ -2,6 +2,15 @@
 
 Cada versión nueva va arriba. La app muestra estas notas en Ajustes ▸ Actualizaciones.
 
+## 1.3.0
+- Tutorial de todas las funciones (botón ❓ abajo a la derecha y en Ajustes): 59 temas, despacio y paso a paso; cada paso aparece cuando tú quieres.
+- En cada tema, «😕 No entendí» da una segunda explicación más fácil, con un ejemplo de todos los días.
+- «🔊 Escuchar» lo lee en voz alta, un poco despacio; «📷 Probarlo ahora» te lleva a usarlo.
+- Deja el dedo sobre cualquier botón (o escena, o pestaña de Pro) y se abre su explicación.
+- En Ajustes, cada sección tiene «❓ ¿Qué es?».
+- La primera vez, la app ofrece el tutorial.
+- Las flechas (← →) ya no salen como cuadritos.
+
 ## 1.2.0
 - Estabilizador nuevo (botón ✋ arriba en VIDEO, también en Ajustes ▸ Estabilizador):
   - Estándar: el de la cámara, ahora también en la vista previa si el celular lo permite.

@@ -42,6 +42,24 @@ pub enum Screen {
     Camera,
     Settings,
     Diagnostics,
+    Tutorial,
+}
+
+/// Estado del tutorial.
+#[derive(Clone, Debug)]
+pub struct Tut {
+    /// Tema abierto (índice en `tutorial::TOPICS`).
+    pub idx: usize,
+    /// Mostrando la lista de temas.
+    pub index: bool,
+    /// Pasos ya mostrados (se enseñan de uno en uno).
+    pub steps: usize,
+    /// Se pidió la segunda explicación ("No entendí").
+    pub simple: bool,
+    /// Pantalla a la que se regresa.
+    pub back: Screen,
+    /// Aviso de la voz (por ejemplo, que aún se prepara).
+    pub voice_msg: Option<(String, Instant)>,
 }
 
 /// Qué foto se toma al terminar de enfocar.
@@ -240,6 +258,12 @@ pub enum Action {
     StartInterval,
     StopInterval,
     OpenDiagnostics,
+    OpenTutorial,
+    Help(&'static str),
+    CloseTutorial,
+    TutSpeak(String),
+    TutTry(crate::tutorial::Try),
+    WelcomeDone,
     StartSelfTest,
     StopSelfTest,
     ClearLog,
@@ -335,6 +359,7 @@ pub struct App {
     test_media: Vec<GlobalRef>,
     pub selftest: Option<SelfTest>,
     pub last_test: Vec<TestCase>,
+    pub tut: Tut,
     pub moon_exp: i64,
     pub shot: Shot,
     preview: Option<PreviewBuf>,
@@ -429,6 +454,7 @@ impl App {
             test_media: Vec::new(),
             selftest: None,
             last_test: Vec::new(),
+            tut: Tut { idx: 0, index: true, steps: 1, simple: false, back: Screen::Camera, voice_msg: None },
             moon_exp: 1_000_000,
             shot: Shot::Idle,
             preview: None,
@@ -2346,6 +2372,87 @@ impl App {
                 },
                 Action::OpenSettings => self.screen = Screen::Settings,
                 Action::OpenDiagnostics => self.screen = Screen::Diagnostics,
+                Action::OpenTutorial => {
+                    if self.screen != Screen::Tutorial {
+                        self.tut.back = self.screen;
+                    }
+                    self.tut.index = true;
+                    self.screen = Screen::Tutorial;
+                    self.settings.seen_welcome = true;
+                    android::tts_init(&self.app);
+                }
+                Action::Help(id) => {
+                    if let Some(i) = crate::tutorial::index_of(id) {
+                        if self.screen != Screen::Tutorial {
+                            self.tut.back = self.screen;
+                        }
+                        self.tut.idx = i;
+                        self.tut.index = false;
+                        self.tut.steps = 1;
+                        self.tut.simple = false;
+                        self.screen = Screen::Tutorial;
+                        android::tts_init(&self.app);
+                    }
+                }
+                Action::CloseTutorial => {
+                    android::tts_stop();
+                    self.screen = self.tut.back;
+                    self.save_settings();
+                }
+                Action::TutSpeak(text) => {
+                    let msg = if android::tts_speak(&text) {
+                        "🔊 Leyendo… (toca 🔊 otra vez para repetir)"
+                    } else {
+                        android::tts_init(&self.app);
+                        "La voz se está preparando. Toca 🔊 otra vez en unos segundos."
+                    };
+                    self.tut.voice_msg = Some((msg.to_string(), Instant::now()));
+                }
+                Action::TutTry(t) => {
+                    use crate::tutorial::{ProTab, Try};
+                    android::tts_stop();
+                    self.screen = Screen::Camera;
+                    let photo = |app: &mut App| {
+                        if app.settings.capture != Capture::Photo && !app.is_recording() {
+                            app.actions.push(Action::SetCapture(Capture::Photo));
+                        }
+                    };
+                    match t {
+                        Try::None => {}
+                        Try::Photo => photo(self),
+                        Try::Video => {
+                            if self.settings.capture != Capture::Video {
+                                self.actions.push(Action::SetCapture(Capture::Video));
+                            }
+                        }
+                        Try::Scene(sc) => {
+                            if self.settings.scene != sc {
+                                self.actions.push(Action::SetScene(sc));
+                            }
+                        }
+                        Try::Pro(tab) => {
+                            photo(self);
+                            if self.settings.scene != Scene::Pro {
+                                self.actions.push(Action::SetScene(Scene::Pro));
+                            }
+                            self.pro.param = match tab {
+                                ProTab::Iso => ProParam::Iso,
+                                ProTab::Shutter => ProParam::Shutter,
+                                ProTab::Focus => ProParam::Focus,
+                                ProTab::Balance => ProParam::Awb,
+                                ProTab::Ev => ProParam::Ev,
+                                ProTab::Profile => ProParam::Profile,
+                                ProTab::More => ProParam::More,
+                            };
+                        }
+                        Try::Settings => self.screen = Screen::Settings,
+                        Try::Diagnostics => self.screen = Screen::Diagnostics,
+                    }
+                }
+                Action::WelcomeDone => {
+                    self.settings.seen_welcome = true;
+                    self.save_settings();
+                }
                 Action::CloseSettings => {
                     self.screen =
                         if self.screen == Screen::Diagnostics { Screen::Settings } else { Screen::Camera };
@@ -2670,7 +2777,17 @@ impl App {
                     InputStatus::Handled
                 } else if self.screen != Screen::Camera {
                     if k.action() == KeyAction::Up {
-                        self.actions.push(Action::CloseSettings);
+                        if self.screen == Screen::Tutorial && !self.tut.index {
+                            // Atrás desde un tema: primero a la lista de temas.
+                            android::tts_stop();
+                            self.tut.index = true;
+                        } else {
+                            self.actions.push(if self.screen == Screen::Tutorial {
+                                Action::CloseTutorial
+                            } else {
+                                Action::CloseSettings
+                            });
+                        }
                         self.redraw = true;
                     }
                     InputStatus::Handled
@@ -3053,6 +3170,7 @@ impl App {
     }
 
     fn shutdown(&mut self) {
+        android::tts_shutdown();
         if let Some(g) = self.gfx.as_mut() {
             g.detach_encoder();
         }

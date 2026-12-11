@@ -18,6 +18,13 @@ pub const WINE: Color32 = Color32::from_rgb(122, 30, 44);
 pub const REC: Color32 = Color32::from_rgb(229, 57, 53);
 
 pub fn setup_style(ctx: &egui::Context) {
+    // Las flechas (← → ▸) solo vienen en la letra Hack: se agrega como respaldo del texto normal
+    // (si no, salen como cuadritos).
+    let mut fonts = egui::FontDefinitions::default();
+    if let Some(fam) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
+        fam.push("Hack".to_owned());
+    }
+    ctx.set_fonts(fonts);
     ctx.options_mut(|o| {
         o.max_passes = std::num::NonZeroUsize::new(1).expect("1");
         // Con el dedo es fácil moverse un poco al tocar: más tolerancia para que el toque cuente.
@@ -93,10 +100,12 @@ fn round_button(
     enabled: bool,
 ) -> bool {
     let rect = Rect::from_center_size(center, Vec2::splat(radius * 2.0 + 8.0));
-    let resp = ui.interact(rect, Id::new(id), if enabled { Sense::click() } else { Sense::hover() });
+    // Siempre sensible al toque: así, dejando el dedo encima, se abre la ayuda aunque esté apagado.
+    let resp = ui.interact(rect, Id::new(id), Sense::click());
+    ask_help(ui, &resp, id);
     let p = ui.painter();
     let mut bg = if active { GOLD } else { Color32::from_black_alpha(115) };
-    if resp.is_pointer_button_down_on() {
+    if enabled && resp.is_pointer_button_down_on() {
         bg = if active { GOLD.gamma_multiply(0.8) } else { Color32::from_white_alpha(60) };
     }
     p.circle_filled(center, radius, bg);
@@ -146,6 +155,7 @@ pub fn draw(app: &mut App, ctx: &egui::Context) {
         Screen::Camera => camera_screen(app, ctx),
         Screen::Settings => settings_screen(app, ctx),
         Screen::Diagnostics => diagnostics_screen(app, ctx),
+        Screen::Tutorial => tutorial_screen(app, ctx),
     }
 }
 
@@ -621,6 +631,16 @@ fn camera_screen(app: &mut App, ctx: &egui::Context) {
         // --- Mensajes de estado (permiso / cámara)
         status_overlay(app, ui);
 
+        // --- Bienvenida (solo la primera vez): invitar al tutorial.
+        if !app.settings.seen_welcome && app.perm == Perm::Granted && !testing {
+            welcome_card(app, ui, pr);
+        }
+
+        // --- Ayuda pedida dejando el dedo sobre un botón.
+        if let Some(topic) = take_help_request(ctx) {
+            app.actions.push(Action::Help(topic));
+        }
+
         // --- Avisos cortos
         if let Some((msg, t)) = app.toasts.last()
             && t.elapsed() < Duration::from_millis(2800)
@@ -636,6 +656,41 @@ fn camera_screen(app: &mut App, ctx: &egui::Context) {
             painter.rect_filled(r, 14.0, Color32::from_rgba_premultiplied(20, 16, 16, 225));
             painter.galley(r.min + vec2(14.0, 8.0), galley, Color32::WHITE);
         }
+    });
+}
+
+fn welcome_card(app: &mut App, ui: &mut Ui, pr: Rect) {
+    let r = Rect::from_center_size(pr.center(), vec2(pr.width() - 36.0, 270.0));
+    ui.painter().rect_filled(r, 20.0, Color32::from_rgba_premultiplied(24, 18, 18, 240));
+    ui.painter().rect_stroke(r, 20.0, Stroke::new(1.5_f32, GOLD), StrokeKind::Inside);
+    ui.scope_builder(UiBuilder::new().max_rect(r.shrink(18.0)), |ui| {
+        ui.vertical_centered(|ui| {
+            ui.label(egui::RichText::new("👋 ¡Hola!").size(26.0).strong());
+            ui.label(
+                egui::RichText::new("¿Quieres aprender a usar la cámara? Va despacio y paso a paso.")
+                    .size(18.0),
+            );
+            ui.add_space(6.0);
+            if big_button(ui, "▶ Sí, enséñame", true, r.width() - 60.0) {
+                app.actions.push(Action::WelcomeDone);
+                app.actions.push(Action::OpenTutorial);
+            }
+            if ui
+                .add(
+                    egui::Button::new(egui::RichText::new("Ahora no").size(17.0)).min_size(vec2(160.0, 44.0)),
+                )
+                .clicked()
+            {
+                app.actions.push(Action::WelcomeDone);
+            }
+            ui.label(
+                egui::RichText::new(
+                    "Después: toca ❓ abajo, o deja el dedo sobre cualquier botón para saber qué hace.",
+                )
+                .size(14.0)
+                .color(Color32::from_gray(190)),
+            );
+        });
     });
 }
 
@@ -766,10 +821,15 @@ fn focus_marker(
 fn tool_button(ui: &mut Ui, id: &str, center: Pos2, label: &str, active: bool, enabled: bool) -> bool {
     let r = 18.0;
     let rect = Rect::from_center_size(center, Vec2::splat(r * 2.0 + 6.0));
-    let resp = ui.interact(rect, Id::new(id), if enabled { Sense::click() } else { Sense::hover() });
+    let resp = ui.interact(rect, Id::new(id), Sense::click());
+    ask_help(ui, &resp, id);
     let p = ui.painter();
     let bg = if active { GOLD } else { Color32::from_black_alpha(125) };
-    p.circle_filled(center, r, if resp.is_pointer_button_down_on() { bg.gamma_multiply(0.7) } else { bg });
+    p.circle_filled(
+        center,
+        r,
+        if enabled && resp.is_pointer_button_down_on() { bg.gamma_multiply(0.7) } else { bg },
+    );
     let fg = if !enabled {
         Color32::from_gray(110)
     } else if active {
@@ -919,6 +979,7 @@ fn focus_bar(app: &mut App, ui: &mut Ui, info: &camera::CamInfo, pr: Rect) {
     let d = app.mf.unwrap_or(live.focus_dist.clamp(0.0, max));
     let track = Rect::from_min_max(pos2(r.min.x + 34.0, y - 18.0), pos2(r.max.x - 110.0, y + 18.0));
     let resp = ui.interact(track, Id::new("barra_enfoque"), Sense::click_and_drag());
+    ask_help(ui, &resp, "barra_enfoque");
     if (resp.dragged() || resp.clicked())
         && let Some(p) = resp.interact_pointer_pos()
     {
@@ -1045,6 +1106,7 @@ fn top_bar(app: &mut App, ui: &mut Ui, video: bool) {
         let locked = app.busy_capturing() || testing;
         let resp =
             ui.interact(rr, Id::new("proporcion"), if locked { Sense::hover() } else { Sense::click() });
+        ask_help(ui, &resp, "proporcion");
         ui.painter().rect_filled(rr, 16.0, Color32::from_black_alpha(115));
         ui.painter().text(
             rr.center(),
@@ -1136,6 +1198,7 @@ fn zoom_chips(app: &mut App, ui: &mut Ui, info: &camera::CamInfo, pr: Rect) {
         let active = i == best;
         let r = Rect::from_center_size(c, vec2(w, 34.0));
         let resp = ui.interact(r, Id::new(("zoom", i)), Sense::click());
+        ask_help(ui, &resp, if *f >= 1000.0 { "zoom_macro" } else { "zoom" });
         let p = ui.painter();
         p.circle_filled(
             c,
@@ -1184,6 +1247,9 @@ fn scene_row(app: &mut App, ui: &mut Ui, locked: bool) {
                             vec2(cw, r.height()),
                             if locked { Sense::hover() } else { Sense::click() },
                         );
+                        if resp.long_touched() {
+                            ask_help_topic(ui, crate::tutorial::topic_for_scene(*s));
+                        }
                         let selected = current == *s;
                         if selected && app.scene_scrolled != Some(current) {
                             ui.scroll_to_rect(cell, Some(egui::Align::Center));
@@ -1239,6 +1305,7 @@ fn mode_row(app: &mut App, ui: &mut Ui, locked: bool) {
         let cell = Rect::from_center_size(pos2(x, c.y), vec2(100.0, r.height()));
         let resp =
             ui.interact(cell, Id::new(("modo", i)), if locked { Sense::hover() } else { Sense::click() });
+        ask_help(ui, &resp, if *cap == Capture::Photo { "foto" } else { "video" });
         let selected = app.settings.capture == *cap;
         let col = if selected { GOLD } else { Color32::from_gray(if locked { 100 } else { 200 }) };
         ui.painter().text(
@@ -1254,6 +1321,10 @@ fn mode_row(app: &mut App, ui: &mut Ui, locked: bool) {
         if resp.clicked() {
             app.actions.push(Action::SetCapture(*cap));
         }
+    }
+    // ❓ Tutorial (siempre a la mano).
+    if round_button(ui, "ayuda", pos2(r.max.x - 30.0, c.y), 17.0, "❓", false, app.selftest.is_none()) {
+        app.actions.push(Action::OpenTutorial);
     }
 }
 
@@ -1340,6 +1411,7 @@ fn bottom_controls(app: &mut App, ui: &mut Ui, video: bool, recording: bool) {
     } else {
         let r = Rect::from_center_size(left, Vec2::splat(54.0));
         let resp = ui.interact(r, Id::new("galeria"), Sense::click());
+        ask_help(ui, &resp, "galeria");
         let p = ui.painter();
         if let Some(t) = &app.thumb {
             let size = t.size_vec2();
@@ -1428,6 +1500,20 @@ fn pro_panel(app: &mut App, ui: &mut Ui, info: &camera::CamInfo, rect: Rect) {
                     );
                     if r.clicked() {
                         app.actions.push(Action::ProParam(p));
+                    }
+                    if r.long_touched() {
+                        ask_help_topic(
+                            ui,
+                            match p {
+                                ProParam::Iso => "pro_iso",
+                                ProParam::Shutter => "pro_velocidad",
+                                ProParam::Focus => "pro_enfoque",
+                                ProParam::Awb => "pro_balance",
+                                ProParam::Ev => "pro_ev",
+                                ProParam::Profile => "pro_perfil",
+                                ProParam::More => "pro_mas",
+                            },
+                        );
                     }
                 }
             });
@@ -1670,6 +1756,18 @@ fn section(ui: &mut Ui, title: &str) {
     ui.separator();
 }
 
+/// Título de sección con "❓ ¿Qué es?" que abre la explicación en el tutorial.
+fn section_help(app: &mut App, ui: &mut Ui, title: &str, topic: &'static str) {
+    ui.add_space(14.0);
+    ui.horizontal(|ui| {
+        ui.label(egui::RichText::new(title).size(14.0).strong().color(GOLD));
+        if ui.small_button("❓ ¿Qué es?").clicked() {
+            app.actions.push(Action::Help(topic));
+        }
+    });
+    ui.separator();
+}
+
 fn settings_screen(app: &mut App, ctx: &egui::Context) {
     egui::CentralPanel::default().show(ctx, |ui| {
         let safe = app.layout.safe;
@@ -1683,9 +1781,20 @@ fn settings_screen(app: &mut App, ctx: &egui::Context) {
         let before: Settings = app.settings.clone();
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             ui.set_max_width(safe.width() - 24.0);
+            if ui
+                .add(
+                    egui::Button::new(
+                        egui::RichText::new("❓ Tutorial: cómo se usa todo, paso a paso").size(17.0).color(GOLD),
+                    )
+                    .min_size(vec2(safe.width() - 24.0, 48.0)),
+                )
+                .clicked()
+            {
+                app.actions.push(Action::OpenTutorial);
+            }
             updates_section(app, ui);
 
-            section(ui, "FOTO");
+            section_help(app, ui, "FOTO", "ajustes_foto");
             let app_raw_ok = app.info().map(|i| i.raw_size().is_some()).unwrap_or(false);
             let s = &mut app.settings;
             ui.checkbox(&mut s.volume_shutter, "Botones de volumen para tomar foto o grabar");
@@ -1747,7 +1856,7 @@ fn settings_screen(app: &mut App, ctx: &egui::Context) {
                 ui.add(egui::Slider::new(&mut s.interval_count, 2..=500));
             });
 
-            section(ui, "VIDEO");
+            section_help(app, ui, "VIDEO", "ajustes_video");
             let info = app.cam.as_ref().and_then(|c| c.info()).cloned();
             let s = &mut app.settings;
             ui.horizontal_wrapped(|ui| {
@@ -1797,7 +1906,7 @@ fn settings_screen(app: &mut App, ctx: &egui::Context) {
                 ui.selectable_value(&mut s.video_kind, VideoKind::SlowMo, "Cámara lenta");
             });
 
-            section(ui, "ESTABILIZADOR");
+            section_help(app, ui, "ESTABILIZADOR", "estabilizador");
             let eis_ok = app.info().cloned().map(|i| app.eis_supported(&i)).unwrap_or(false);
             let s = &mut app.settings;
             ui.horizontal_wrapped(|ui| {
@@ -1818,7 +1927,7 @@ fn settings_screen(app: &mut App, ctx: &egui::Context) {
             ui.checkbox(&mut s.steady_shot, "Fotos: disparo estable (espera a que el pulso se quede quieto)");
             ui.checkbox(&mut s.stab_photo_preview, "Fotos: vista previa estabilizada por la cámara");
 
-            section(ui, "AYUDAS EN PANTALLA");
+            section_help(app, ui, "AYUDAS EN PANTALLA", "nivel");
             let s = &mut app.settings;
             ui.checkbox(&mut s.grid, "Cuadrícula");
             ui.horizontal_wrapped(|ui| {
@@ -1841,7 +1950,7 @@ fn settings_screen(app: &mut App, ctx: &egui::Context) {
             notes_small(ui, "El contorno marca con color los bordes que están nítidos: sirve para saber qué quedó enfocado. No sale en la foto.");
             ui.checkbox(&mut s.suggestions, "Sugerir escena (luna, atardecer, noche, insectos)");
 
-            section(ui, "DIAGNÓSTICO");
+            section_help(app, ui, "DIAGNÓSTICO", "diagnostico");
             if ui.button(egui::RichText::new("🔧 Diagnóstico y autoprueba").color(GOLD)).clicked() {
                 app.actions.push(Action::OpenDiagnostics);
             }
@@ -1901,7 +2010,7 @@ fn settings_eq(a: &Settings, b: &Settings) -> bool {
 }
 
 fn updates_section(app: &mut App, ui: &mut Ui) {
-    section(ui, "ACTUALIZACIONES");
+    section_help(app, ui, "ACTUALIZACIONES", "actualizaciones");
     ui.label(format!("Versión instalada: {}", version::CURRENT));
     let mut auto = app.settings.auto_update;
     if ui.checkbox(&mut auto, "Buscar actualizaciones automáticamente").changed() {
@@ -2142,4 +2251,207 @@ fn cam_details(ui: &mut Ui, i: &camera::CamInfo) {
         .size(12.5)
         .color(Color32::from_gray(185)),
     );
+}
+
+// ====================================================================== Tutorial
+
+/// Pide la ayuda de un botón si se dejó el dedo encima (se abre al terminar de dibujar).
+fn ask_help(ui: &Ui, resp: &egui::Response, widget: &str) {
+    if resp.long_touched()
+        && let Some(topic) = crate::tutorial::topic_for_widget(widget)
+    {
+        ask_help_topic(ui, topic);
+    }
+}
+
+fn ask_help_topic(ui: &Ui, topic: &'static str) {
+    ui.ctx().data_mut(|d| d.insert_temp(Id::new("ayuda_pedida"), topic));
+}
+
+fn take_help_request(ctx: &egui::Context) -> Option<&'static str> {
+    ctx.data_mut(|d| d.remove_temp::<&'static str>(Id::new("ayuda_pedida")))
+}
+
+/// Botón grande y fácil de tocar.
+fn big_button(ui: &mut Ui, text: &str, gold: bool, width: f32) -> bool {
+    let t = egui::RichText::new(text).size(20.0).color(if gold { Color32::BLACK } else { Color32::WHITE });
+    let b = egui::Button::new(t)
+        .fill(if gold { GOLD } else { Color32::from_rgb(48, 40, 40) })
+        .corner_radius(14.0)
+        .min_size(vec2(width, 54.0));
+    ui.add(b).clicked()
+}
+
+fn tutorial_screen(app: &mut App, ctx: &egui::Context) {
+    use crate::tutorial::{Group, TOPICS, Try};
+    egui::CentralPanel::default().show(ctx, |ui| {
+        let safe = app.layout.safe;
+        let w = safe.width() - 28.0;
+        ui.add_space((safe.min.y - ui.min_rect().min.y).max(0.0) + 6.0);
+        ui.horizontal(|ui| {
+            if ui.button(egui::RichText::new("← Volver").size(18.0)).clicked() {
+                app.actions.push(Action::CloseTutorial);
+            }
+            ui.heading("❓ Tutorial");
+            if !app.tut.index && ui.button(egui::RichText::new("☰ Temas").size(18.0)).clicked() {
+                app.tut.index = true;
+            }
+        });
+        ui.add_space(4.0);
+
+        if app.tut.index {
+            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                ui.set_max_width(w);
+                ui.label(
+                    egui::RichText::new(
+                        "Aquí aprendes a usar todo, despacio y paso a paso. Nada avanza solo: tú decides cuándo seguir.",
+                    )
+                    .size(18.0),
+                );
+                ui.label(
+                    egui::RichText::new(
+                        "Si algo no se entiende, toca «😕 No entendí» y te lo explico de otra forma, más fácil.",
+                    )
+                    .size(18.0)
+                    .color(GOLD),
+                );
+                ui.add_space(6.0);
+                if big_button(ui, "▶ Empezar desde el principio", true, w) {
+                    go_topic(app, 0);
+                }
+                for g in Group::ALL {
+                    ui.add_space(14.0);
+                    ui.label(egui::RichText::new(g.title()).size(17.0).strong().color(GOLD));
+                    for (i, t) in TOPICS.iter().enumerate().filter(|(_, t)| t.group == g) {
+                        let b = egui::Button::new(egui::RichText::new(format!("{}   {}", t.icon, t.title)).size(18.0))
+                            .min_size(vec2(w, 46.0));
+                        if ui.add(b).clicked() {
+                            go_topic(app, i);
+                        }
+                    }
+                }
+                ui.add_space(40.0);
+            });
+            return;
+        }
+
+        let n = TOPICS.len();
+        let idx = app.tut.idx.min(n - 1);
+        let t = &TOPICS[idx];
+        ui.label(
+            egui::RichText::new(format!("Tema {} de {}  ·  {}", idx + 1, n, t.group.title()))
+                .size(14.0)
+                .color(Color32::from_gray(180)),
+        );
+        ui.add(egui::ProgressBar::new((idx + 1) as f32 / n as f32).desired_height(6.0));
+        // Contenido con desplazamiento; abajo quedan fijos los botones para cambiar de tema.
+        let nav_h = 70.0;
+        let avail = (ui.available_height() - nav_h).max(120.0);
+        egui::ScrollArea::vertical().max_height(avail).auto_shrink([false, false]).show(ui, |ui| {
+            ui.set_max_width(w);
+            ui.add_space(6.0);
+            ui.vertical_centered(|ui| {
+                ui.label(egui::RichText::new(t.icon).size(52.0));
+                ui.label(egui::RichText::new(t.title).size(26.0).strong());
+            });
+            ui.add_space(8.0);
+            card(ui, w, Color32::from_rgb(30, 25, 25), |ui| {
+                ui.label(egui::RichText::new("¿Qué es?").size(16.0).color(GOLD).strong());
+                ui.label(egui::RichText::new(t.what).size(21.0));
+            });
+            ui.add_space(8.0);
+            ui.label(egui::RichText::new("¿Cómo se usa?").size(16.0).color(GOLD).strong());
+            let shown = app.tut.steps.clamp(1, t.steps.len());
+            for (k, step) in t.steps.iter().take(shown).enumerate() {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(egui::RichText::new(format!(" {} ", k + 1)).size(20.0).strong().color(Color32::BLACK).background_color(GOLD));
+                    ui.label(egui::RichText::new(*step).size(20.0));
+                });
+                ui.add_space(4.0);
+            }
+            if shown < t.steps.len() {
+                if big_button(ui, &format!("👉 Siguiente paso ({} de {})", shown + 1, t.steps.len()), true, w) {
+                    app.tut.steps = shown + 1;
+                }
+                if ui.link(egui::RichText::new("Ver todos los pasos de una vez").size(15.0)).clicked() {
+                    app.tut.steps = t.steps.len();
+                }
+            } else {
+                ui.label(egui::RichText::new("✔ ¡Esos son todos los pasos!").size(18.0).color(FOCUS_OK));
+            }
+            ui.add_space(10.0);
+            if !app.tut.simple {
+                if big_button(ui, "😕 No entendí", false, w) {
+                    app.tut.simple = true;
+                    app.tut.steps = t.steps.len();
+                }
+            } else {
+                card(ui, w, WINE, |ui| {
+                    ui.label(egui::RichText::new("Dicho más fácil:").size(16.0).color(GOLD).strong());
+                    ui.label(egui::RichText::new(t.simple).size(22.0));
+                });
+                ui.label(
+                    egui::RichText::new("¿Todavía no? Escúchalo con 🔊 o pruébalo con 📷: lo entiendes mejor haciéndolo.")
+                        .size(15.0)
+                        .color(Color32::from_gray(190)),
+                );
+            }
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                let speak = egui::RichText::new(if app.tut.simple { "🔊 Escuchar lo fácil" } else { "🔊 Escuchar" }).size(19.0);
+                if ui.add(egui::Button::new(speak).min_size(vec2(150.0, 48.0))).clicked() {
+                    app.actions.push(Action::TutSpeak(crate::tutorial::speech(t, app.tut.simple)));
+                }
+                if t.try_it != Try::None
+                    && ui
+                        .add(egui::Button::new(egui::RichText::new("📷 Probarlo ahora").size(19.0).color(GOLD)).min_size(vec2(150.0, 48.0)))
+                        .clicked()
+                {
+                    app.actions.push(Action::TutTry(t.try_it));
+                }
+            });
+            if let Some((m, at)) = &app.tut.voice_msg
+                && at.elapsed() < Duration::from_secs(6)
+            {
+                ui.label(egui::RichText::new(m.as_str()).size(15.0).color(Color32::from_gray(200)));
+                ctx.request_repaint_after(Duration::from_millis(500));
+            }
+            ui.add_space(20.0);
+        });
+        // Navegación entre temas.
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            let bw = (w - 16.0) / 2.0;
+            if idx > 0 {
+                if big_button(ui, "← Anterior", false, bw) {
+                    go_topic(app, idx - 1);
+                }
+            } else if big_button(ui, "☰ Temas", false, bw) {
+                app.tut.index = true;
+            }
+            if idx + 1 < n {
+                if big_button(ui, "Siguiente tema →", true, bw) {
+                    go_topic(app, idx + 1);
+                }
+            } else if big_button(ui, "✔ Terminar", true, bw) {
+                app.actions.push(Action::CloseTutorial);
+            }
+        });
+    });
+}
+
+fn go_topic(app: &mut App, i: usize) {
+    crate::android::tts_stop();
+    app.tut.idx = i;
+    app.tut.index = false;
+    app.tut.steps = 1;
+    app.tut.simple = false;
+    app.tut.voice_msg = None;
+}
+
+fn card(ui: &mut Ui, w: f32, fill: Color32, add: impl FnOnce(&mut Ui)) {
+    egui::Frame::new().fill(fill).corner_radius(14.0).inner_margin(14.0).show(ui, |ui| {
+        ui.set_width(w - 28.0);
+        add(ui);
+    });
 }
