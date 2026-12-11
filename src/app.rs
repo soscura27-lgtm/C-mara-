@@ -1975,30 +1975,18 @@ impl App {
         if scene.close_up() {
             self.legend_at = Some(Instant::now());
         }
-        // Lente macro dedicada (si el celular la deja usar).
-        let macro_lens = self.main_index().and_then(|m| {
-            self.cam
-                .as_ref()
-                .and_then(|c| c.lens_options(m).into_iter().find(|l| l.2 == "Macro").map(|l| l.0))
-        });
-        if prev == Scene::Macro && self.selected_cam.is_some() && self.selected_cam == macro_lens {
-            self.selected_cam = None;
-        }
         let range = self
             .main_index()
             .and_then(|m| self.cam.as_ref().and_then(|c| c.cams.get(m)).map(|i| i.zoom))
             .unwrap_or((1.0, 1.0));
+        // Macro usa la lente principal con 2× (enfoca sola, tiene enfoque manual y mucha más
+        // resolución). La lente macro dedicada, de enfoque fijo y 2 MP, queda en el botón 🔬.
         self.zoom = match scene {
-            Scene::Insects => 2.0f32.clamp(range.0, range.1),
+            Scene::Insects | Scene::Macro => 2.0f32.clamp(range.0, range.1),
             Scene::Moon => 4.0f32.clamp(range.0, range.1),
-            // Sin lente macro: un poco de zoom deja estar más lejos (la lente principal no enfoca tan cerca).
-            Scene::Macro if macro_lens.is_none() => 2.0f32.clamp(range.0, range.1),
             _ => 1.0f32.clamp(range.0, range.1),
         };
-        if scene == Scene::Macro && macro_lens.is_some() && !self.settings.front {
-            self.selected_cam = macro_lens;
-            self.zoom = 1.0;
-        } else if self.selected_cam.is_some() && scene != prev {
+        if self.selected_cam.is_some() && scene != prev {
             self.selected_cam = None;
         }
         if scene == Scene::Moon {
@@ -2323,6 +2311,7 @@ impl App {
         let video = self.settings.capture == Capture::Video;
         let want_analysis = self.analysis_at.elapsed() > Duration::from_millis(200);
         let peaking_on = self.peaking_on();
+        let peak_noise = ((self.live().iso as f32 - 800.0) / 6400.0).clamp(0.0, 1.0) * 0.06;
         let loupe = self.loupe();
         let want_thumb = self.want_thumb;
         let mut analysis_px = None;
@@ -2340,6 +2329,8 @@ impl App {
                     peaking: peaking_on,
                     zebra: self.settings.zebra,
                     peak_color: self.settings.peaking_rgb(),
+                    // Con ISO alto hay más grano: el contorno pide bordes más marcados.
+                    noise: peak_noise,
                 };
                 if self.screen == Screen::Camera {
                     gfx.draw_preview(&buf, &style);

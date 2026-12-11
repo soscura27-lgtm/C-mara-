@@ -42,6 +42,8 @@ pub struct PreviewStyle {
     pub peaking: bool,
     pub zebra: bool,
     pub peak_color: [f32; 3],
+    /// Ruido esperado (sube con el ISO): sube los umbrales del contorno.
+    pub noise: f32,
 }
 
 const VS: &str = r#"#version 100
@@ -57,6 +59,12 @@ void main() {
 }
 "#;
 
+/// Contorno de enfoque: un borde está nítido si casi todo su cambio de luz ocurre en 1-2 píxeles.
+/// Se compara la pendiente fina (Sobel) con el contraste total a lo ancho del borde (hasta 3
+/// píxeles a cada lado, en la dirección del gradiente). Un borde borroso tiene mucho contraste
+/// pero repartido: su pendiente fina es baja y no se marca aunque sea muy contrastado (cables
+/// blancos, luces). El ruido no llega al contraste mínimo. Solo ASCII dentro del shader: algunos
+/// drivers rechazan otros caracteres hasta en comentarios.
 const FS: &str = r#"#version 100
 #extension GL_OES_EGL_image_external : require
 precision highp float;
@@ -65,26 +73,49 @@ uniform vec2 u_texel;
 uniform float u_peaking;
 uniform float u_zebra;
 uniform vec3 u_peak_color;
+uniform float u_noise;
 varying highp vec2 v_st;
 float luma(vec3 c) { return dot(c, vec3(0.299, 0.587, 0.114)); }
 float lt(vec2 o) { return luma(texture2D(u_tex, v_st + o * u_texel).rgb); }
+float lp(vec2 p) { return luma(texture2D(u_tex, p).rgb); }
 void main() {
     vec3 c = texture2D(u_tex, v_st).rgb;
     if (u_peaking > 0.5) {
-        // Sobel 3x3: marca los bordes nítidos (lo que está en foco).
+        // Focus peaking (ver explicacion en Rust arriba): pendiente fina vs contraste total.
         float tl = lt(vec2(-1.0, -1.0)); float t = lt(vec2(0.0, -1.0)); float tr = lt(vec2(1.0, -1.0));
         float l = lt(vec2(-1.0, 0.0));                                   float r = lt(vec2(1.0, 0.0));
         float bl = lt(vec2(-1.0, 1.0));  float b = lt(vec2(0.0, 1.0));  float br = lt(vec2(1.0, 1.0));
-        float gx = (tr + 2.0 * r + br) - (tl + 2.0 * l + bl);
-        float gy = (bl + 2.0 * b + br) - (tl + 2.0 * t + tr);
-        float edge = smoothstep(0.30, 0.60, length(vec2(gx, gy)));
-        c = mix(c, u_peak_color, edge * 0.9);
+        float gx = ((tr + 2.0 * r + br) - (tl + 2.0 * l + bl)) * 0.25;
+        float gy = ((bl + 2.0 * b + br) - (tl + 2.0 * t + tr)) * 0.25;
+        float fine = length(vec2(gx, gy));
+        if (fine > 0.08 + u_noise) {
+            vec2 n = vec2(gx, gy) / fine * u_texel;
+            // Lado claro: maximo; lado oscuro: minimo (asi tambien salen las lineas finas).
+            float up = max(max(lp(v_st + n), lp(v_st + 2.0 * n)), lp(v_st + 3.0 * n));
+            float dn = min(min(lp(v_st - n), lp(v_st - 2.0 * n)), lp(v_st - 3.0 * n));
+            float coarse = up - dn;
+            float edge = smoothstep(0.14 + u_noise, 0.22 + u_noise, coarse)
+                * smoothstep(0.62, 0.90, fine / max(coarse, 0.001))
+                * smoothstep(0.09 + u_noise, 0.14 + u_noise, fine);
+            c = mix(c, u_peak_color, edge * 0.85);
+        }
     }
     if (u_zebra > 0.5 && luma(c) > 0.96) {
         float st = mod(gl_FragCoord.x + gl_FragCoord.y, 18.0);
         if (st < 9.0) { c = vec3(0.05); }
     }
     gl_FragColor = vec4(c, 1.0);
+}
+"#;
+
+/// Por si el driver rechaza el shader completo: solo la imagen (sin contorno ni cebra).
+const FS_SAFE: &str = r#"#version 100
+#extension GL_OES_EGL_image_external : require
+precision mediump float;
+uniform samplerExternalOES u_tex;
+varying highp vec2 v_st;
+void main() {
+    gl_FragColor = vec4(texture2D(u_tex, v_st).rgb, 1.0);
 }
 "#;
 
@@ -107,6 +138,7 @@ pub struct Gfx {
     u_zebra: Option<glow::UniformLocation>,
     u_tex: Option<glow::UniformLocation>,
     u_peak_color: Option<glow::UniformLocation>,
+    u_noise: Option<glow::UniformLocation>,
     cache: Vec<Cached>,
     cache_gen: u64,
     frame: u64,
@@ -193,7 +225,13 @@ impl Gfx {
         }
 
         let (prog, vao, vbo, fbo, fbo_tex) = unsafe {
-            let prog = Self::compile(&gl)?;
+            let prog = match Self::compile(&gl, FS) {
+                Ok(p) => p,
+                Err(e) => {
+                    log::error!("El shader de la vista previa falló; se usa uno simple: {e}");
+                    Self::compile(&gl, FS_SAFE)?
+                }
+            };
             let vao = gl.create_vertex_array().map_err(|e| e.to_string())?;
             let vbo = gl.create_buffer().map_err(|e| e.to_string())?;
             gl.bind_vertex_array(Some(vao));
@@ -210,6 +248,7 @@ impl Gfx {
             (prog, vao, vbo, fbo, fbo_tex)
         };
         let u = |n: &str| unsafe { gl.get_uniform_location(prog, n) };
+        let u_noise = u("u_noise");
         let (u_ms, u_mt, u_texel, u_peaking, u_zebra, u_tex, u_peak_color) =
             (u("u_ms"), u("u_mt"), u("u_texel"), u("u_peaking"), u("u_zebra"), u("u_tex"), u("u_peak_color"));
 
@@ -232,6 +271,7 @@ impl Gfx {
             u_zebra,
             u_tex,
             u_peak_color,
+            u_noise,
             cache: Vec::new(),
             cache_gen: 0,
             frame: 0,
@@ -244,16 +284,22 @@ impl Gfx {
         Ok(g)
     }
 
-    unsafe fn compile(gl: &glow::Context) -> Result<glow::Program, String> {
+    unsafe fn compile(gl: &glow::Context, fs: &str) -> Result<glow::Program, String> {
         unsafe {
             let prog = gl.create_program()?;
             let mut shaders = Vec::new();
-            for (kind, src) in [(glow::VERTEX_SHADER, VS), (glow::FRAGMENT_SHADER, FS)] {
+            for (kind, src) in [(glow::VERTEX_SHADER, VS), (glow::FRAGMENT_SHADER, fs)] {
                 let sh = gl.create_shader(kind)?;
                 gl.shader_source(sh, src);
                 gl.compile_shader(sh);
                 if !gl.get_shader_compile_status(sh) {
-                    return Err(format!("Shader: {}", gl.get_shader_info_log(sh)));
+                    let log = gl.get_shader_info_log(sh);
+                    gl.delete_shader(sh);
+                    for old in shaders {
+                        gl.delete_shader(old);
+                    }
+                    gl.delete_program(prog);
+                    return Err(format!("Shader: {log}"));
                 }
                 gl.attach_shader(prog, sh);
                 shaders.push(sh);
@@ -262,7 +308,12 @@ impl Gfx {
             gl.bind_attrib_location(prog, 1, "a_uv");
             gl.link_program(prog);
             if !gl.get_program_link_status(prog) {
-                return Err(format!("Programa: {}", gl.get_program_info_log(prog)));
+                let log = gl.get_program_info_log(prog);
+                for sh in shaders {
+                    gl.delete_shader(sh);
+                }
+                gl.delete_program(prog);
+                return Err(format!("Programa: {log}"));
             }
             for sh in shaders {
                 gl.detach_shader(prog, sh);
@@ -440,6 +491,7 @@ impl Gfx {
             gl.uniform_1_f32(self.u_zebra.as_ref(), if style.zebra && !plain { 1.0 } else { 0.0 });
             let pc = style.peak_color;
             gl.uniform_3_f32(self.u_peak_color.as_ref(), pc[0], pc[1], pc[2]);
+            gl.uniform_1_f32(self.u_noise.as_ref(), style.noise);
             gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
             gl.bind_texture(TEXTURE_EXTERNAL_OES, None);
             gl.bind_vertex_array(None);

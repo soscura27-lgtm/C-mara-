@@ -298,6 +298,23 @@ fn camera_screen(app: &mut App, ctx: &egui::Context) {
             }
         }
 
+        // --- Lente de enfoque fijo (la macro de 2 MP): explicar cómo se usa
+        let fixed_lens = info
+            .as_ref()
+            .map(|i| i.min_focus == 0.0 && !i.is_front() && app.selected_cam.is_some())
+            .unwrap_or(false);
+        if fixed_lens {
+            let text = "🔬 Lente macro: enfoque fijo a unos 4 cm. Acerca o aleja el celular hasta que se vea nítido. Para más detalle usa 2×.";
+            let galley = painter.layout(text.to_string(), FontId::proportional(13.0), Color32::WHITE, pr.width() - 90.0);
+            let y = lay.overlay_bottom - 82.0;
+            let bg = Rect::from_min_size(
+                pos2(pr.min.x + 10.0, y - galley.size().y - 12.0),
+                galley.size() + vec2(20.0, 12.0),
+            );
+            painter.rect_filled(bg, 10.0, Color32::from_black_alpha(160));
+            painter.galley(bg.min + vec2(10.0, 6.0), galley, Color32::WHITE);
+        }
+
         // --- Zoom y lentes
         if let Some(info) = info.as_ref() {
             zoom_chips(app, ui, info, pr);
@@ -321,7 +338,10 @@ fn camera_screen(app: &mut App, ctx: &egui::Context) {
             let color = peaking_color_name(app.settings.peaking_color);
             let text = format!("◎ Contorno de enfoque: lo nítido se marca en {color}. Tócalo para apagarlo.");
             let galley = painter.layout(text, FontId::proportional(13.0), Color32::WHITE, pr.width() - 90.0);
-            let y = lay.overlay_bottom - 112.0 - if app.mf_panel { 50.0 } else { 0.0 };
+            let y = lay.overlay_bottom
+                - 112.0
+                - if app.mf_panel { 50.0 } else { 0.0 }
+                - if fixed_lens { 60.0 } else { 0.0 };
             let bg = Rect::from_min_size(
                 pos2(pr.min.x + 10.0, y - galley.size().y - 12.0),
                 galley.size() + vec2(20.0, 12.0),
@@ -382,7 +402,7 @@ fn camera_screen(app: &mut App, ctx: &egui::Context) {
         // --- Intervalómetro en marcha
         if let Some((next, done)) = app.interval {
             let left = next.saturating_duration_since(Instant::now()).as_secs_f32().ceil() as u32;
-            let label = format!("⏲ {}/{} · próxima en {} s", done, app.settings.interval_count, left);
+            let label = format!("⏳ {}/{} · próxima en {} s", done, app.settings.interval_count, left);
             let c = pos2(pr.center().x - 20.0, pr.min.y + 30.0);
             let r = Rect::from_center_size(c, vec2(230.0, 36.0));
             painter.rect_filled(r, 18.0, Color32::from_black_alpha(170));
@@ -805,7 +825,7 @@ fn scene_tools(app: &mut App, ui: &mut Ui, info: &camera::CamInfo, pr: Rect, loc
                 y += step;
             }
             Scene::Macro | Scene::Plants if info.can_manual_focus() => {
-                if tool_button(ui, "t_apilar", pos2(x, y), "⧉", app.settings.focus_stack, !locked) {
+                if tool_button(ui, "t_apilar", pos2(x, y), "📚", app.settings.focus_stack, !locked) {
                     app.settings.focus_stack = !app.settings.focus_stack;
                     let on = app.settings.focus_stack;
                     app.toast(if on {
@@ -849,7 +869,7 @@ fn scene_tools(app: &mut App, ui: &mut Ui, info: &camera::CamInfo, pr: Rect, loc
         }
         // Intervalómetro (todas las escenas de foto).
         let running = app.interval.is_some();
-        if tool_button(ui, "t_intervalo", pos2(x, y), "⏲", running, !locked || running) {
+        if tool_button(ui, "t_intervalo", pos2(x, y), "⏳", running, !locked || running) {
             app.actions.push(if running { Action::StopInterval } else { Action::StartInterval });
         }
     }
@@ -1540,7 +1560,7 @@ fn pro_more(app: &mut App, ui: &mut Ui, info: &camera::CamInfo) {
         }
     });
     ui.horizontal_wrapped(|ui| {
-        ui.label("⏲ Cada");
+        ui.label("⏳ Cada");
         for t in Settings::INTERVALS {
             let label = if t >= 60 { format!("{}m", t / 60) } else { format!("{t}s") };
             changed |= ui.selectable_value(&mut app.settings.interval_s, t, label).changed();
@@ -1764,7 +1784,7 @@ fn settings_screen(app: &mut App, ctx: &egui::Context) {
             ui.checkbox(&mut s.suggestions, "Sugerir escena (luna, atardecer, noche, insectos)");
 
             section(ui, "DIAGNÓSTICO");
-            if ui.button(egui::RichText::new("🩺 Diagnóstico y autoprueba").color(GOLD)).clicked() {
+            if ui.button(egui::RichText::new("🔧 Diagnóstico y autoprueba").color(GOLD)).clicked() {
                 app.actions.push(Action::OpenDiagnostics);
             }
             notes_small(ui, "Prueba sola cada escena en foto y video, y muestra el registro de errores.");

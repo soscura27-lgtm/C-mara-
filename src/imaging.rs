@@ -54,14 +54,15 @@ impl Recipe {
     }
     fn saturation(self) -> f32 {
         match self {
-            Recipe::Night => 1.06,
-            Recipe::Sunset => 1.15,
+            // El procesador de la cámara ya satura: aquí solo retoques pequeños.
+            Recipe::Night => 1.0,
+            Recipe::Sunset => 1.08,
             Recipe::Moon => 0.85,
             Recipe::Plain => 1.0,
-            Recipe::Hdr => 1.05,
-            Recipe::Macro => 1.06,
-            Recipe::Plants => 1.08,
-            Recipe::Underwater => 1.12,
+            Recipe::Hdr => 1.0,
+            Recipe::Macro => 0.97,
+            Recipe::Plants => 1.0,
+            Recipe::Underwater => 1.05,
         }
     }
     fn chroma_denoise(self) -> usize {
@@ -603,7 +604,7 @@ fn render(
         let v = vv[cy * cw + cx] as f32 - 2048.0;
         let g = gain[yv[y * w + x] as usize];
         let yt = yy * g;
-        let s = if plants { sat * (1.0 + 0.30 * foliage_weight(u, v)) } else { sat };
+        let s = if plants { sat * (1.0 + 0.15 * foliage_weight(u, v)) } else { sat };
         let r = yy + 1.402 * v;
         let gg = yy - 0.344_136 * u - 0.714_136 * v;
         let b = yy + 1.772 * u;

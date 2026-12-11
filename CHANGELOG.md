@@ -2,6 +2,12 @@
 
 Cada versión nueva va arriba. La app muestra estas notas en Ajustes ▸ Actualizaciones.
 
+## 1.1.1
+- Contorno de enfoque rehecho: ya no pinta puntos rojos en cosas borrosas muy contrastadas (cables, luces) ni en el grano; solo marca lo que de verdad está nítido, incluidas líneas finas como patas o antenas.
+- Macro ahora usa la lente principal con 2× (enfoca sola y tiene mucha más resolución). La lente macro de 2 MP sigue en el botón 🔬, con aviso de que su enfoque es fijo (unos 4 cm).
+- Colores más naturales: menos saturación en las fotos de Macro, Plantas, Acuático, Atardecer, Anochecer y HDR.
+- Íconos que salían como cuadritos (apilar enfoque, intervalómetro, diagnóstico) arreglados.
+
 ## 1.1.0
 - Enfoque arreglado en todas las escenas: antes de cada foto la cámara enfoca y espera a que confirme (ya no dispara desenfocado).
 - Tocar para enfocar hace un barrido nuevo en ese punto; el cuadro se pone verde al enfocar y rojo si no pudo (con aviso de "aléjate un poco" de cerca).
