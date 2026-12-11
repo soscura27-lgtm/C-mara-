@@ -18,7 +18,9 @@ cualquier Android 11 o más nuevo con procesador ARM de 64 bits.
 | 🐟 Acuático | Balance propio que recupera el rojo, 4 tomas a 1/125 s | Balance corregido en vivo |
 | 🎯 Pro | ISO/velocidad con prioridad, enfoque, Kelvin, perfiles, RAW (DNG), horquillado, intervalómetro | Lo mismo en video |
 
-Antes de cada foto la cámara enfoca y espera la confirmación. Enfoque manual ⌖ con lupa en cualquier
+Estabilizador de video: Estándar (el de la cámara), Súper estable y Fijo (propios, con giroscopio y
+corrección por cuadro en la GPU), y "disparo estable" en fotos. Antes de cada foto la cámara enfoca y
+espera la confirmación. Enfoque manual ⌖ con lupa en cualquier
 escena, HDR en Auto, foto 4:3 o 16:9, ráfaga manteniendo el obturador, autoprueba y registro en
 Ajustes ▸ Diagnóstico.
 
@@ -58,6 +60,7 @@ cargo test --release             # pruebas del apilado, EXIF y versiones (en la 
 - `src/color.rs` — balance en Kelvin con las matrices del sensor y curvas de perfil (con pruebas).
 - `src/dng.rs` — escritor de RAW DNG (con pruebas).
 - `src/logbuf.rs` — registro en memoria para la pantalla de diagnóstico.
+- `src/stab.rs` — estabilizador con giroscopio: integración, cámara virtual suave y homografía (con pruebas).
 - `src/stacker.rs` — hilo que junta las tomas YUV y comprime a JPEG con el codificador del sistema.
 - `src/recorder.rs` — video: MediaCodec + AAudio + AMediaMuxer, pausa, timelapse, cámara lenta.
 - `src/app.rs` / `src/ui.rs` — lógica y pantalla (egui).

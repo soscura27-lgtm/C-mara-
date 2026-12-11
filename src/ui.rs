@@ -4,7 +4,7 @@
 use crate::app::{Action, App, Perm, ProParam, Screen, Shot, TestState, Wb};
 use crate::camera::{self, val};
 use crate::color::Profile;
-use crate::settings::{Aspect, Capture, Flash, PhotoRes, Scene, Settings, VideoKind, VideoRes};
+use crate::settings::{Aspect, Capture, Flash, PhotoRes, Scene, Settings, StabMode, VideoKind, VideoRes};
 use crate::update::UpdState;
 use crate::version;
 use egui::{
@@ -448,8 +448,39 @@ fn camera_screen(app: &mut App, ctx: &egui::Context) {
             ctx.request_repaint_after(Duration::from_millis(200));
         }
 
+        // --- Estabilizador activo (video)
+        if video && let Some(i) = info.as_ref() {
+            let label = match app.settings.stab {
+                StabMode::Off => None,
+                StabMode::Standard => None,
+                m if app.eis_active(i) => Some(format!("✋ {}", m.label())),
+                m => Some(format!("✋ {} → estándar", m.label())),
+            };
+            if let Some(text) = label {
+                let top = pr.min.y + if app.settings.histogram { 66.0 } else { 12.0 };
+                let galley = painter.layout_no_wrap(text, FontId::proportional(13.0), GOLD);
+                let bg = Rect::from_min_size(pos2(pr.min.x + 10.0, top), galley.size() + vec2(16.0, 8.0));
+                painter.rect_filled(bg, 10.0, Color32::from_black_alpha(150));
+                painter.galley(bg.min + vec2(8.0, 4.0), galley, GOLD);
+            }
+        }
+
         // --- Estados de disparo
         match app.shot {
+            Shot::Steady { since } => {
+                let a = (since.elapsed().as_secs_f32() * 6.0).sin() * 0.5 + 0.5;
+                let c = pos2(pr.center().x, lay.overlay_bottom - 110.0);
+                let r = Rect::from_center_size(c, vec2(190.0, 40.0));
+                painter.rect_filled(r, 20.0, Color32::from_black_alpha(170));
+                painter.text(
+                    c,
+                    Align2::CENTER_CENTER,
+                    "✋ Quieto un instante…",
+                    FontId::proportional(15.0),
+                    GOLD.gamma_multiply(0.6 + 0.4 * a),
+                );
+                ctx.request_repaint();
+            }
             Shot::Countdown { until, .. } => {
                 let left = until.saturating_duration_since(Instant::now()).as_secs_f32().ceil() as i32;
                 text_shadow(
@@ -928,7 +959,7 @@ fn focus_bar(app: &mut App, ui: &mut Ui, info: &camera::CamInfo, pr: Rect) {
 fn top_bar(app: &mut App, ui: &mut Ui, video: bool) {
     let r = app.layout.top_bar;
     let y = r.center().y;
-    let n = 5.0;
+    let n = if video { 6.0 } else { 5.0 };
     let step = r.width() / n;
     let x = |i: f32| r.min.x + step * (i + 0.5);
     let rad = 19.0;
@@ -973,9 +1004,15 @@ fn top_bar(app: &mut App, ui: &mut Ui, video: bool) {
         if resp.clicked() && !testing {
             app.actions.push(Action::CycleVideoRes);
         }
+        // Estabilizador: apagado → estándar → súper estable → fijo.
+        let stab = app.settings.stab;
+        if round_button(ui, "estabilizador", pos2(x(3.0), y), rad, "✋", stab != StabMode::Off, !testing) {
+            app.actions.push(Action::CycleStab);
+        }
+        small_badge(ui, pos2(x(3.0), y), stab.short());
         let audio_ok = app.settings.video_kind == VideoKind::Normal;
         let mic = if app.settings.audio && audio_ok { "🎤" } else { "🔇" };
-        if round_button(ui, "audio", pos2(x(3.0), y), rad, mic, false, audio_ok) {
+        if round_button(ui, "audio", pos2(x(4.0), y), rad, mic, false, audio_ok) {
             app.actions.push(Action::ToggleAudio);
         }
     } else {
@@ -1025,11 +1062,12 @@ fn top_bar(app: &mut App, ui: &mut Ui, video: bool) {
         }
     }
     let update_ready = matches!(app.updater.get(), UpdState::Available(_) | UpdState::Ready { .. });
-    if round_button(ui, "ajustes", pos2(x(4.0), y), rad, "⚙", false, !testing) {
+    let last = n - 1.0;
+    if round_button(ui, "ajustes", pos2(x(last), y), rad, "⚙", false, !testing) {
         app.actions.push(Action::OpenSettings);
     }
     if update_ready {
-        ui.painter().circle_filled(pos2(x(4.0) + 14.0, y - 14.0), 5.0, GOLD);
+        ui.painter().circle_filled(pos2(x(last) + 14.0, y - 14.0), 5.0, GOLD);
     }
 }
 
@@ -1745,7 +1783,6 @@ fn settings_screen(app: &mut App, ctx: &egui::Context) {
                 ui.selectable_value(&mut s.video_quality, 2, "Máxima");
             });
             ui.checkbox(&mut s.hevc, "HEVC (H.265): videos más ligeros");
-            ui.checkbox(&mut s.stabilization, "Estabilización de video");
             ui.checkbox(&mut s.audio, "Grabar sonido");
             ui.horizontal_wrapped(|ui| {
                 ui.label("Timelapse");
@@ -1759,6 +1796,27 @@ fn settings_screen(app: &mut App, ctx: &egui::Context) {
                 ui.selectable_value(&mut s.video_kind, VideoKind::Timelapse, "Timelapse");
                 ui.selectable_value(&mut s.video_kind, VideoKind::SlowMo, "Cámara lenta");
             });
+
+            section(ui, "ESTABILIZADOR");
+            let eis_ok = app.info().cloned().map(|i| app.eis_supported(&i)).unwrap_or(false);
+            let s = &mut app.settings;
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Video");
+                for m in [StabMode::Off, StabMode::Standard, StabMode::Super, StabMode::Locked] {
+                    ui.add_enabled_ui(!m.gyro() || eis_ok, |ui| {
+                        ui.selectable_value(&mut s.stab, m, m.label());
+                    });
+                }
+            });
+            notes_small(
+                ui,
+                "Estándar: el de la cámara (también en la vista previa si tu celular lo permite). Súper estable: \
+                 usa el giroscopio 200 veces por segundo y corrige cada cuadro, con un recorte de 1.2×. Fijo: \
+                 como un trípode, la toma no se mueve mientras alcance el recorte (1.35×). Los dos últimos solo \
+                 con la cámara trasera y no en cámara lenta.",
+            );
+            ui.checkbox(&mut s.steady_shot, "Fotos: disparo estable (espera a que el pulso se quede quieto)");
+            ui.checkbox(&mut s.stab_photo_preview, "Fotos: vista previa estabilizada por la cámara");
 
             section(ui, "AYUDAS EN PANTALLA");
             let s = &mut app.settings;
@@ -1991,6 +2049,16 @@ fn diagnostics_screen(app: &mut App, ctx: &egui::Context) {
                 ));
                 let peaking = if app.peaking_on() { "encendido" } else { "apagado" };
                 ui.label(format!("Contorno de enfoque: {peaking}"));
+                let gyro = app.sensors.motion.has_gyro.load(std::sync::atomic::Ordering::Relaxed);
+                ui.label(format!(
+                    "Estabilizador: {} · giroscopio {} ({:.3} rad/s) · propio {} · modos de la cámara {:?} · OIS {:?}",
+                    app.settings.stab.label(),
+                    if gyro { "sí" } else { "no" },
+                    app.sensors.motion.turn_speed().min(99.0),
+                    if app.eis_active(&i) { "activo" } else if app.eis_supported(&i) { "listo" } else { "no disponible" },
+                    i.vstab_modes,
+                    i.ois_modes
+                ));
                 cam_details(ui, &i);
             } else {
                 ui.label("Sin cámara abierta.");

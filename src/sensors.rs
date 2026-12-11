@@ -1,10 +1,12 @@
 //! Acelerómetro: hacia dónde está girado el celular (para orientar fotos y videos), nivel del
 //! horizonte y si está quieto (tripié), que permite exposiciones más largas de noche.
+//! Giroscopio (200 por segundo): para el estabilizador propio y el "disparo estable".
 
+use crate::stab::GyroLog;
 use ndk_sys as ffi;
 use std::ffi::CString;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
 #[derive(Default)]
@@ -17,6 +19,9 @@ pub struct Motion {
     shake_bits: AtomicU32,
     /// ¿Está boca arriba/abajo? (el ángulo no sirve).
     pub flat: AtomicBool,
+    /// Lecturas integradas del giroscopio.
+    pub gyro: Mutex<GyroLog>,
+    pub has_gyro: AtomicBool,
 }
 
 impl Motion {
@@ -41,6 +46,17 @@ impl Motion {
     }
     pub fn is_steady(&self) -> bool {
         self.shake() < 0.035
+    }
+    /// Velocidad de giro suavizada (rad/s); sin giroscopio, infinita.
+    pub fn turn_speed(&self) -> f64 {
+        if !self.has_gyro.load(Ordering::Relaxed) {
+            return f64::INFINITY;
+        }
+        self.gyro.lock().map(|g| g.speed).unwrap_or(f64::INFINITY)
+    }
+    /// El pulso está quieto (menos de ~2° por segundo).
+    pub fn hand_steady(&self) -> bool {
+        self.turn_speed() < 0.035
     }
 }
 
@@ -102,6 +118,16 @@ unsafe fn sensor_loop(pkg: CString, run: Arc<AtomicBool>, motion: Arc<Motion>) {
             return;
         }
         ffi::ASensorEventQueue_registerSensor(queue, sensor, 20_000, 0);
+        // Giroscopio a 200 Hz (más rápido pide un permiso especial).
+        let gyro = ffi::ASensorManager_getDefaultSensor(mgr, ffi::ASENSOR_TYPE_GYROSCOPE);
+        if !gyro.is_null() && ffi::ASensorEventQueue_registerSensor(queue, gyro, 5_000, 0) >= 0 {
+            motion.has_gyro.store(true, Ordering::Relaxed);
+            if let Ok(mut g) = motion.gyro.lock() {
+                g.clear();
+            }
+        } else {
+            log::warn!("Sin giroscopio: el estabilizador propio no está disponible");
+        }
 
         let mut g = [0.0f32, 9.8, 0.0];
         let mut mags: [f32; 100] = [9.8; 100];
@@ -116,6 +142,12 @@ unsafe fn sensor_loop(pkg: CString, run: Arc<AtomicBool>, motion: Arc<Motion>) {
                 }
                 for ev in &events[..n as usize] {
                     let d = ev.__bindgen_anon_1.__bindgen_anon_1.data;
+                    if ev.type_ == ffi::ASENSOR_TYPE_GYROSCOPE {
+                        if let Ok(mut g) = motion.gyro.lock() {
+                            g.push(ev.timestamp, [d[0], d[1], d[2]]);
+                        }
+                        continue;
+                    }
                     let (x, y, z) = (d[0], d[1], d[2]);
                     // Filtro paso bajo para la gravedad.
                     let a = 0.2;
@@ -129,6 +161,10 @@ unsafe fn sensor_loop(pkg: CString, run: Arc<AtomicBool>, motion: Arc<Motion>) {
             update(&motion, g, &mags);
         }
         ffi::ASensorEventQueue_disableSensor(queue, sensor);
+        if !gyro.is_null() {
+            ffi::ASensorEventQueue_disableSensor(queue, gyro);
+        }
+        motion.has_gyro.store(false, Ordering::Relaxed);
         ffi::ASensorManager_destroyEventQueue(mgr, queue);
     }
 }

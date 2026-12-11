@@ -210,6 +210,50 @@ impl VideoRes {
     }
 }
 
+/// Estabilizador de video.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize, Default)]
+pub enum StabMode {
+    Off,
+    /// El de la cámara (EIS + OIS), también en la vista previa si el celular lo permite.
+    #[default]
+    Standard,
+    /// Propio con giroscopio: más recorte y movimiento muy suave.
+    Super,
+    /// Propio con giroscopio: trípode virtual, la toma se queda fija.
+    Locked,
+}
+
+impl StabMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            StabMode::Off => "Apagado",
+            StabMode::Standard => "Estándar",
+            StabMode::Super => "Súper estable",
+            StabMode::Locked => "Fijo (trípode)",
+        }
+    }
+    pub fn short(self) -> &'static str {
+        match self {
+            StabMode::Off => "no",
+            StabMode::Standard => "E",
+            StabMode::Super => "S",
+            StabMode::Locked => "F",
+        }
+    }
+    /// ¿Usa el estabilizador propio con giroscopio?
+    pub fn gyro(self) -> bool {
+        matches!(self, StabMode::Super | StabMode::Locked)
+    }
+    pub fn next(self) -> StabMode {
+        match self {
+            StabMode::Off => StabMode::Standard,
+            StabMode::Standard => StabMode::Super,
+            StabMode::Super => StabMode::Locked,
+            StabMode::Locked => StabMode::Off,
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize, Default)]
 pub enum VideoKind {
     #[default]
@@ -252,6 +296,12 @@ pub struct Settings {
     pub video_fps: u8,
     pub hevc: bool,
     pub stabilization: bool,
+    /// Modo del estabilizador de video.
+    pub stab: StabMode,
+    /// Fotos: esperar a que el pulso esté quieto antes de disparar.
+    pub steady_shot: bool,
+    /// Fotos: estabilizar también la vista previa (la que da la cámara).
+    pub stab_photo_preview: bool,
     pub audio: bool,
     pub video_kind: VideoKind,
     pub timelapse_factor: u16,
@@ -306,6 +356,9 @@ impl Default for Settings {
             video_fps: 30,
             hevc: false,
             stabilization: true,
+            stab: StabMode::Standard,
+            steady_shot: true,
+            stab_photo_preview: false,
             audio: true,
             video_kind: VideoKind::Normal,
             timelapse_factor: 10,
@@ -385,6 +438,11 @@ impl Settings {
         }
         self.interval_count = self.interval_count.clamp(2, 999);
         self.video_quality = self.video_quality.min(2);
+        // Ajustes de versiones viejas: "estabilización" apagada = estabilizador apagado.
+        if !self.stabilization {
+            self.stab = StabMode::Off;
+            self.stabilization = true;
+        }
         self
     }
 }

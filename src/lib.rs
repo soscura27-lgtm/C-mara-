@@ -8,6 +8,7 @@ pub mod dng;
 pub mod exif;
 pub mod imaging;
 pub mod settings;
+pub mod stab;
 pub mod version;
 
 #[cfg(target_os = "android")]

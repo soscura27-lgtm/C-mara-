@@ -15,7 +15,8 @@ use crate::imaging::Recipe;
 use crate::input::TouchInput;
 use crate::recorder::{RecordCfg, Recorder};
 use crate::sensors::Sensors;
-use crate::settings::{Capture, Flash, PhotoRes, Scene, Settings, VideoKind};
+use crate::settings::{Capture, Flash, PhotoRes, Scene, Settings, StabMode, VideoKind};
+use crate::stab::{self, CamGeom, Stabilizer, Style};
 use crate::stacker::{StackJob, StackMode, StackWorker};
 use crate::storage::{JpegReceiver, RawReceiver, Saver, Stamp};
 use crate::update::{UpdState, Updater};
@@ -69,6 +70,10 @@ pub enum Shot {
     Countdown {
         until: Instant,
         total: u8,
+    },
+    /// Esperando a que el pulso esté quieto para disparar.
+    Steady {
+        since: Instant,
     },
     /// Enfocando / midiendo el flash antes de disparar.
     /// `trig0`: disparos de enfoque y de flash confirmados antes de pedir los nuestros.
@@ -207,6 +212,7 @@ pub enum Action {
     ToggleGrid,
     CycleVideoRes,
     CycleVideoKind,
+    CycleStab,
     ToggleAudio,
     TogglePause,
     FocusAt(f32, f32),
@@ -318,6 +324,11 @@ pub struct App {
     af_scan: bool,
     /// Barra de enfoque manual visible.
     pub mf_panel: bool,
+    /// Estabilizador propio (giroscopio) y su última corrección (homografía de la vista).
+    stabilizer: Stabilizer,
+    pub stab_h: Option<[f32; 9]>,
+    /// El estabilizador propio no se pudo usar en este celular: se usa el de la cámara.
+    pub eis_fallback: bool,
     /// Balance propio bajo el agua (ganancias R, G, G, B).
     uw_gains: Option<[f32; 4]>,
     /// Archivos guardados durante la autoprueba (para borrarlos al final).
@@ -411,6 +422,9 @@ impl App {
             scene_scrolled: None,
             af_scan: false,
             mf_panel: false,
+            stabilizer: Stabilizer::default(),
+            stab_h: None,
+            eis_fallback: false,
             uw_gains: None,
             test_media: Vec::new(),
             selftest: None,
@@ -666,6 +680,17 @@ impl App {
                 let raw = if self.raw_active(info) { info.raw_size() } else { None };
                 PipeKey { cam, preview, still, encoder: false, raw }
             }
+            Capture::Video if self.eis_active(info) => {
+                // Estabilizador propio: la cámara entrega cuadros del tamaño del video a la GPU, que
+                // los corrige y los manda a la pantalla y al codificador.
+                PipeKey {
+                    cam,
+                    preview: self.record_size(info),
+                    still: Still::None,
+                    encoder: false,
+                    raw: None,
+                }
+            }
             Capture::Video => {
                 let preview = info
                     .pick_size(camera::FMT_PRIVATE, 16.0 / 9.0, 1920, 1080, 1920 * 1080)
@@ -742,6 +767,8 @@ impl App {
                 Ok(y) => {
                     self.yuv = y;
                     self.configured = Some(key);
+                    self.stabilizer.reset();
+                    self.stab_h = None;
                     self.applied = None;
                     self.cam_status = None;
                     self.preview = None;
@@ -863,6 +890,86 @@ impl App {
         }
     }
 
+    /// ¿Se puede usar el estabilizador propio con esta cámara? (trasera, con giroscopio y con una
+    /// pantalla que permita dibujar en el video)
+    pub fn eis_supported(&self, info: &CamInfo) -> bool {
+        !info.is_front()
+            && self.sensors.motion.has_gyro.load(std::sync::atomic::Ordering::Relaxed)
+            && self.gfx.as_ref().map(|g| g.recordable).unwrap_or(false)
+            && !self.eis_fallback
+    }
+
+    /// Estabilizador propio activo (video, modo Súper o Fijo, y se puede).
+    pub fn eis_active(&self, info: &CamInfo) -> bool {
+        self.settings.capture == Capture::Video
+            && self.settings.stab.gyro()
+            && self.settings.video_kind != VideoKind::SlowMo
+            && self.eis_supported(info)
+    }
+
+    /// Modo de estabilización que se le pide a la cámara.
+    fn camera_vstab(&self, info: &CamInfo) -> u8 {
+        if self.settings.capture == Capture::Photo {
+            return if self.settings.stab_photo_preview { val::VSTAB_PREVIEW } else { val::VSTAB_OFF };
+        }
+        match self.settings.stab {
+            StabMode::Off => val::VSTAB_OFF,
+            // Con el propio, la cámara no debe estabilizar (si no, se corrige dos veces).
+            _ if self.eis_active(info) => val::VSTAB_OFF,
+            _ => val::VSTAB_PREVIEW,
+        }
+    }
+
+    /// Geometría de la cámara para el cuadro (tamaño, focal en píxeles y ejes).
+    fn cam_geom(&self, info: &CamInfo, w: i32, h: i32) -> CamGeom {
+        let live = self.live();
+        let focal = if live.focal > 0.0 { live.focal } else { info.focal } as f64;
+        let pixel_w = if info.pixel_array.0 > 0 { info.pixel_array.0 } else { info.active.2 } as f64;
+        let f = stab::focal_px(
+            focal,
+            info.sensor_mm.0 as f64,
+            pixel_w,
+            info.active.2 as f64,
+            info.active.3 as f64,
+            w as f64,
+            h as f64,
+            self.zoom.max(1.0) as f64,
+        );
+        CamGeom { w: w as f64, h: h as f64, f, dev_to_cam: stab::back_camera_axes(info.orientation) }
+    }
+
+    /// Instante del medio de la exposición de un cuadro, en el reloj del giroscopio (arranque).
+    fn frame_mid_time(&self, info: &CamInfo, ts: i64) -> i64 {
+        let live = self.live();
+        let mut t = ts + live.exposure_ns.max(0) / 2 + live.rs_skew.max(0) / 2;
+        if !info.ts_realtime {
+            // Reloj monotónico: sumar el tiempo que el celular estuvo dormido.
+            let now = |clock| {
+                let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+                unsafe { libc::clock_gettime(clock, &mut ts) };
+                ts.tv_sec * 1_000_000_000 + ts.tv_nsec
+            };
+            t += now(libc::CLOCK_BOOTTIME) - now(libc::CLOCK_MONOTONIC);
+        }
+        t
+    }
+
+    /// Corrección del estabilizador para un cuadro (o solo el recorte si aún no hay datos).
+    fn stab_matrix(&mut self, info: &CamInfo, buf: &PreviewBuf) -> [f32; 9] {
+        let style = if self.settings.stab == StabMode::Locked { Style::Locked } else { Style::Smooth };
+        let geom = self.cam_geom(info, buf.w, buf.h);
+        let t = self.frame_mid_time(info, buf.ts);
+        let h = match self.sensors.motion.gyro.lock() {
+            Ok(log) => self.stabilizer.frame(&log, t, &geom, style),
+            Err(_) => None,
+        };
+        h.unwrap_or_else(|| {
+            let ic = 1.0 / style.crop() as f32;
+            let o = (1.0 - ic) / 2.0;
+            [ic, 0.0, o, 0.0, ic, o, 0.0, 0.0, 1.0]
+        })
+    }
+
     /// Ajustes de la cámara según escena, toques y ajustes del usuario.
     pub fn controls(&self, info: &CamInfo, purpose: Purpose) -> Controls {
         let s = &self.settings;
@@ -871,7 +978,8 @@ impl App {
             preview_aspect: if video { 16.0 / 9.0 } else { self.photo_aspect() },
             zoom: self.zoom,
             ev: self.ev,
-            video_stab: video && s.stabilization,
+            vstab: self.camera_vstab(info),
+            ois: !self.eis_active(info),
             jpeg_quality: s.jpeg_quality,
             video,
             profile: s.profile,
@@ -1030,6 +1138,12 @@ impl App {
                 self.shot = Shot::Idle; // tocar otra vez cancela
                 return;
             }
+            Shot::Steady { .. } => {
+                // Tocar otra vez mientras espera: disparar ya.
+                self.shot = Shot::Idle;
+                self.take_photo();
+                return;
+            }
             Shot::Idle => {}
             _ => return,
         }
@@ -1042,6 +1156,15 @@ impl App {
                 until: Instant::now() + Duration::from_secs(self.settings.timer_s as u64),
                 total: self.settings.timer_s,
             };
+            return;
+        }
+        // Disparo estable: si la mano se mueve, esperar un instante a que se quede quieta.
+        if self.settings.steady_shot
+            && self.settings.scene != Scene::Insects
+            && self.sensors.motion.has_gyro.load(std::sync::atomic::Ordering::Relaxed)
+            && !self.sensors.motion.hand_steady()
+        {
+            self.shot = Shot::Steady { since: Instant::now() };
             return;
         }
         self.take_photo();
@@ -1572,6 +1695,12 @@ impl App {
                 self.shot = Shot::Idle;
                 self.take_photo();
             }
+            Shot::Steady { since }
+                if self.sensors.motion.hand_steady() || since.elapsed() > Duration::from_millis(1200) =>
+            {
+                self.shot = Shot::Idle;
+                self.take_photo();
+            }
             Shot::Prepare { since, seq0, trig0, af, ae, plan, unlock } => {
                 let live = self.live();
                 // Los resultados que llegan justo después todavía son de pedidos anteriores: solo
@@ -1717,11 +1846,29 @@ impl App {
             clock_boottime: info.ts_realtime,
             quality: self.settings.video_quality,
         };
+        let eis = self.eis_active(&info);
         match Recorder::start(cfg, self.bus.clone()) {
             Ok(r) => {
+                if eis {
+                    // Estabilizador propio: la GPU dibuja cada cuadro corregido en el codificador.
+                    let attached = match self.gfx.as_mut() {
+                        Some(g) => g.attach_encoder(r.window() as *mut std::ffi::c_void),
+                        None => Err("sin pantalla".into()),
+                    };
+                    if let Err(e) = attached {
+                        log::error!("Estabilizador propio: {e}");
+                        self.eis_fallback = true;
+                        self.toast(
+                            "Tu celular no deja usar el estabilizador propio; se usa el de la cámara.",
+                        );
+                    }
+                }
                 self.rec = Some(r);
                 self.rec_finishing = false;
-                self.configured = None; // la sesión necesita la superficie del codificador
+                self.stabilizer.reset();
+                if !self.eis_active(&info) {
+                    self.configured = None; // la sesión necesita la superficie del codificador
+                }
                 if self.settings.shutter_sound {
                     android::sound_play(android::Sound::StartRecording);
                 }
@@ -1746,6 +1893,10 @@ impl App {
                 let _ = cam.set_repeating(&ctl, Purpose::Preview);
             }
             self.applied = Some((ctl, Purpose::Preview));
+        }
+        // La GPU deja de dibujar en el codificador antes de cerrarlo.
+        if let Some(g) = self.gfx.as_mut() {
+            g.detach_encoder();
         }
         if let Some(r) = self.rec.as_mut() {
             r.stop();
@@ -2128,6 +2279,32 @@ impl App {
                         self.save_settings();
                     }
                 }
+                Action::CycleStab => {
+                    if !self.is_recording() && !self.rec_finishing {
+                        self.settings.stab = self.settings.stab.next();
+                        self.eis_fallback = false;
+                        let mode = self.settings.stab;
+                        let supported = self.info().cloned().map(|i| self.eis_supported(&i)).unwrap_or(false);
+                        let msg = match mode {
+                            StabMode::Off => "Estabilizador apagado".to_string(),
+                            StabMode::Standard => "Estabilizador estándar (el de la cámara)".to_string(),
+                            m if !supported => format!(
+                                "{}: no disponible con esta cámara (frontal o sin giroscopio); se usa el estándar",
+                                m.label()
+                            ),
+                            StabMode::Super => {
+                                "Súper estable: giroscopio, recorte 1.2× y movimiento suave".to_string()
+                            }
+                            StabMode::Locked => {
+                                "Fijo: la toma se queda quieta como en trípode (recorte 1.35×)".to_string()
+                            }
+                        };
+                        self.toast(msg);
+                        self.stabilizer.reset();
+                        self.applied = None;
+                        self.save_settings();
+                    }
+                }
                 Action::ToggleAudio => {
                     if !self.is_recording() {
                         self.settings.audio = !self.settings.audio;
@@ -2311,6 +2488,7 @@ impl App {
         let video = self.settings.capture == Capture::Video;
         let want_analysis = self.analysis_at.elapsed() > Duration::from_millis(200);
         let peaking_on = self.peaking_on();
+        let stab_h = self.stab_h;
         let peak_noise = ((self.live().iso as f32 - 800.0) / 6400.0).clamp(0.0, 1.0) * 0.06;
         let loupe = self.loupe();
         let want_thumb = self.want_thumb;
@@ -2321,11 +2499,18 @@ impl App {
             gfx.begin_frame();
             if let (Some(buf), Some(info)) = (preview, info.as_ref()) {
                 let (ms, mt) = camera::stream_transform(info.orientation, info.is_front());
+                // Giro de la pantalla y, encima, la corrección del estabilizador (si está activo).
+                let base = [ms[0], ms[1], ms[2], mt[0], mt[1], mt[2], 0.0, 0.0, 1.0];
+                let m = match stab_h {
+                    Some(h) => stab::compose(&h, &base),
+                    None => base,
+                };
                 let r = self.layout.preview;
                 let style = PreviewStyle {
                     rect: [r.min.x * ppp, r.min.y * ppp, r.width() * ppp, r.height() * ppp],
-                    ms,
-                    mt,
+                    ms: [m[0], m[1], m[2]],
+                    mt: [m[3], m[4], m[5]],
+                    mw: [m[6], m[7], m[8]],
                     peaking: peaking_on,
                     zebra: self.settings.zebra,
                     peak_color: self.settings.peaking_rgb(),
@@ -2550,9 +2735,14 @@ impl App {
                     }
                 }
                 AppEvent::RecordingFinished { ok, message } => {
+                    if let Some(g) = self.gfx.as_mut() {
+                        g.detach_encoder();
+                    }
                     self.rec = None;
                     self.rec_finishing = false;
-                    self.configured = None; // quitar la superficie del codificador
+                    if self.configured.map(|k| k.encoder).unwrap_or(false) {
+                        self.configured = None; // quitar la superficie del codificador
+                    }
                     let fail = if let Some(m) = message {
                         self.toast(m.clone());
                         (!ok).then_some(m)
@@ -2589,12 +2779,7 @@ impl App {
             c.reap();
         }
         self.ensure_camera();
-        if let Some(c) = self.cam.as_mut()
-            && let Some(b) = c.poll_preview()
-        {
-            self.preview = Some(b);
-            self.redraw = true;
-        }
+        self.pull_frames();
         self.drain_events();
         self.update_shot();
         if self.hold.is_some()
@@ -2826,7 +3011,51 @@ impl App {
         self.screen = Screen::Diagnostics;
     }
 
+    /// Toma los cuadros nuevos de la cámara. Con el estabilizador propio, todos y en orden: cada
+    /// uno se corrige y, si se está grabando, se dibuja en el codificador.
+    fn pull_frames(&mut self) {
+        let Some(info) = self.info().cloned() else { return };
+        let eis = self.eis_active(&info);
+        let frames = match self.cam.as_mut() {
+            Some(c) => c.poll_frames(eis),
+            None => return,
+        };
+        if frames.is_empty() {
+            return;
+        }
+        self.redraw = true;
+        if eis {
+            let recording = self.rec.as_ref().map(|r| !r.is_paused()).unwrap_or(false) && !self.rec_finishing;
+            for buf in &frames {
+                let h = self.stab_matrix(&info, buf);
+                self.stab_h = Some(h);
+                if recording
+                    && let Some(g) = self.gfx.as_mut()
+                    && g.has_encoder()
+                {
+                    let style = PreviewStyle {
+                        rect: [0.0; 4],
+                        ms: [h[0], h[1], h[2]],
+                        mt: [h[3], h[4], h[5]],
+                        mw: [h[6], h[7], h[8]],
+                        peaking: false,
+                        zebra: false,
+                        peak_color: [0.0; 3],
+                        noise: 0.0,
+                    };
+                    g.draw_to_encoder(buf, &style, buf.ts);
+                }
+            }
+        } else {
+            self.stab_h = None;
+        }
+        self.preview = frames.last().copied();
+    }
+
     fn shutdown(&mut self) {
+        if let Some(g) = self.gfx.as_mut() {
+            g.detach_encoder();
+        }
         if let Some(mut r) = self.rec.take() {
             r.join();
         }

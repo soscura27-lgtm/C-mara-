@@ -2,6 +2,15 @@
 
 Cada versión nueva va arriba. La app muestra estas notas en Ajustes ▸ Actualizaciones.
 
+## 1.2.0
+- Estabilizador nuevo (botón ✋ arriba en VIDEO, también en Ajustes ▸ Estabilizador):
+  - Estándar: el de la cámara, ahora también en la vista previa si el celular lo permite.
+  - Súper estable: propio, con el giroscopio a 200 lecturas por segundo; corrige cada cuadro (giro, inclinación y rotación) con un recorte de 1.2× y deja el movimiento suave.
+  - Fijo (trípode): la toma se queda quieta mientras alcance el recorte (1.35×).
+  - Lo que ves en pantalla es lo mismo que se graba.
+- Fotos: "disparo estable" espera un instante a que el pulso se quede quieto antes de disparar (toca otra vez para disparar ya).
+- Diagnóstico muestra el giroscopio, los modos de estabilización de la cámara y el OIS.
+
 ## 1.1.1
 - Contorno de enfoque rehecho: ya no pinta puntos rojos en cosas borrosas muy contrastadas (cables, luces) ni en el grano; solo marca lo que de verdad está nítido, incluidas líneas finas como patas o antenas.
 - Macro ahora usa la lente principal con 2× (enfoca sola y tiene mucha más resolución). La lente macro de 2 MP sigue en el botón 🔬, con aviso de que su enfoque es fijo (unos 4 cm).

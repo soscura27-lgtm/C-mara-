@@ -62,7 +62,11 @@ pub mod val {
     pub const NR_MINIMAL: u8 = 3;
     pub const EDGE_FAST: u8 = 1;
     pub const EDGE_HIGH_QUALITY: u8 = 2;
+    pub const VSTAB_OFF: u8 = 0;
     pub const VSTAB_ON: u8 = 1;
+    /// Android 13+: estabiliza también la vista previa (lo mismo que se graba).
+    pub const VSTAB_PREVIEW: u8 = 2;
+    pub const OIS_OFF: u8 = 0;
     pub const OIS_ON: u8 = 1;
     pub const CAP_MANUAL_SENSOR: u8 = 1;
     pub const INTENT_PREVIEW: u8 = 1;
@@ -456,6 +460,8 @@ pub struct Live {
     pub noise: [f64; 8],
     pub noise_len: u8,
     pub lens_moving: bool,
+    /// Tiempo entre la primera y la última fila del sensor (obturador de cortina).
+    pub rs_skew: i64,
     /// Cuántos disparos de enfoque / medición de flash ya confirmó la cámara en sus resultados.
     pub af_triggers: u32,
     pub ae_triggers: u32,
@@ -555,6 +561,9 @@ unsafe extern "C" fn on_capture_completed(
             l.frame_ns = v;
         }
         l.lens_moving = m.u8(tag!(ACAMERA_LENS_STATE)) == Some(1);
+        if let Some(v) = m.i64(tag!(ACAMERA_SENSOR_ROLLING_SHUTTER_SKEW)) {
+            l.rs_skew = v;
+        }
         // Solo guardar el balance cuando lo decidió la cámara (no el que pusimos a mano).
         if m.u8(tag!(ACAMERA_CONTROL_AWB_MODE)) == Some(val::AWB_MODE_AUTO) {
             let g = m.f32s(tag!(ACAMERA_COLOR_CORRECTION_GAINS));
@@ -938,7 +947,10 @@ pub struct Controls {
     pub flash: Flash,
     pub zoom: f32,
     pub fps: Option<(i32, i32)>,
-    pub video_stab: bool,
+    /// Estabilización de la cámara: 0 apagada, 1 al grabar, 2 también en la vista previa.
+    pub vstab: u8,
+    /// Estabilización óptica (si se puede apagar; si no, siempre va encendida).
+    pub ois: bool,
     pub high_quality: bool,
     pub minimal_nr: bool,
     pub jpeg_orientation: i32,
@@ -970,7 +982,8 @@ impl Default for Controls {
             flash: Flash::Off,
             zoom: 1.0,
             fps: None,
-            video_stab: false,
+            vstab: val::VSTAB_OFF,
+            ois: true,
             high_quality: false,
             minimal_nr: false,
             jpeg_orientation: 0,
@@ -1011,6 +1024,8 @@ pub struct PreviewBuf {
     pub w: i32,
     pub h: i32,
     pub generation: u64,
+    /// Inicio de la exposición (ns, reloj de la cámara).
+    pub ts: i64,
 }
 
 impl CameraCtl {
@@ -1217,7 +1232,8 @@ impl CameraCtl {
         }
         self.generation += 1;
         let mut outputs = Vec::new();
-        let mut preview = Output::reader(cfg.preview.0, cfg.preview.1, FMT_PRIVATE, Some(GPU_SAMPLED), 5)?;
+        // 6 búferes: 2 en uso por la GPU y holgura para no perder cuadros al estabilizar el video.
+        let mut preview = Output::reader(cfg.preview.0, cfg.preview.1, FMT_PRIVATE, Some(GPU_SAMPLED), 6)?;
         let listener = ffi::AImageReader_ImageListener {
             context: Arc::as_ptr(&self.shared) as *mut c_void,
             onImageAvailable: Some(on_preview_image),
@@ -1592,12 +1608,20 @@ impl CameraCtl {
         }
 
         // Estabilización
-        let want_vstab = c.video_stab && info.vstab_modes.contains(&val::VSTAB_ON);
         if !info.vstab_modes.is_empty() {
-            set_u8(tag!(ACAMERA_CONTROL_VIDEO_STABILIZATION_MODE), want_vstab as u8);
+            let mode = if info.vstab_modes.contains(&c.vstab) {
+                c.vstab
+            } else if c.vstab == val::VSTAB_PREVIEW && info.vstab_modes.contains(&val::VSTAB_ON) {
+                val::VSTAB_ON
+            } else {
+                val::VSTAB_OFF
+            };
+            set_u8(tag!(ACAMERA_CONTROL_VIDEO_STABILIZATION_MODE), mode);
         }
         if info.ois_modes.contains(&val::OIS_ON) {
-            set_u8(tag!(ACAMERA_LENS_OPTICAL_STABILIZATION_MODE), val::OIS_ON);
+            let ois =
+                if c.ois || !info.ois_modes.contains(&val::OIS_OFF) { val::OIS_ON } else { val::OIS_OFF };
+            set_u8(tag!(ACAMERA_LENS_OPTICAL_STABILIZATION_MODE), ois);
         }
 
         // Ruido y nitidez
@@ -1687,37 +1711,61 @@ impl CameraCtl {
         self.bundle.as_ref().map(|b| b.still_idx.is_some()).unwrap_or(false)
     }
 
-    /// Si llegó un cuadro nuevo de vista previa, lo toma (y suelta los de hace 2 cuadros).
-    pub fn poll_preview(&mut self) -> Option<PreviewBuf> {
+    /// Cuadros nuevos de la vista previa. Con `all`, todos los que esperan y en orden (para el
+    /// estabilizador, que no debe saltarse ninguno al grabar); si no, solo el más reciente. Los
+    /// búferes de cuadros anteriores se sueltan al empezar (ya los usó la GPU), dejando 2.
+    pub fn poll_frames(&mut self, all: bool) -> Vec<PreviewBuf> {
+        let mut out = Vec::new();
         let frames = self.shared.preview_frames.load(Ordering::Acquire);
-        let b = self.bundle.as_mut()?;
-        if frames == self.seen_frames && !b.held.is_empty() {
-            return None;
-        }
-        self.seen_frames = frames;
-        let reader = b.outputs[b.preview_idx].reader;
-        let mut img: *mut ffi::AImage = null_mut();
-        let st = unsafe { ffi::AImageReader_acquireLatestImage(reader, &mut img) };
-        if st != ffi::media_status_t::AMEDIA_OK || img.is_null() {
-            return None;
-        }
-        b.held.push_back(img);
+        let generation = self.generation;
+        let Some(b) = self.bundle.as_mut() else { return out };
         while b.held.len() > 2 {
             if let Some(old) = b.held.pop_front() {
                 unsafe { ffi::AImage_delete(old) };
             }
         }
-        let mut hwb: *mut ffi::AHardwareBuffer = null_mut();
-        let (mut w, mut h) = (0, 0);
-        unsafe {
-            ffi::AImage_getHardwareBuffer(img, &mut hwb);
-            ffi::AImage_getWidth(img, &mut w);
-            ffi::AImage_getHeight(img, &mut h);
+        if frames == self.seen_frames && !b.held.is_empty() {
+            return out;
         }
-        if hwb.is_null() {
-            return None;
+        self.seen_frames = frames;
+        let reader = b.outputs[b.preview_idx].reader;
+        loop {
+            let mut img: *mut ffi::AImage = null_mut();
+            let st = unsafe {
+                if all {
+                    ffi::AImageReader_acquireNextImage(reader, &mut img)
+                } else {
+                    ffi::AImageReader_acquireLatestImage(reader, &mut img)
+                }
+            };
+            if st != ffi::media_status_t::AMEDIA_OK || img.is_null() {
+                break;
+            }
+            b.held.push_back(img);
+            if !all {
+                while b.held.len() > 2 {
+                    if let Some(old) = b.held.pop_front() {
+                        unsafe { ffi::AImage_delete(old) };
+                    }
+                }
+            }
+            let mut hwb: *mut ffi::AHardwareBuffer = null_mut();
+            let (mut w, mut h, mut ts) = (0, 0, 0i64);
+            unsafe {
+                ffi::AImage_getHardwareBuffer(img, &mut hwb);
+                ffi::AImage_getWidth(img, &mut w);
+                ffi::AImage_getHeight(img, &mut h);
+                ffi::AImage_getTimestamp(img, &mut ts);
+            }
+            if !hwb.is_null() {
+                out.push(PreviewBuf { hwb, w, h, generation, ts });
+            }
+            // Sin `all` basta uno; con `all`, sin pasar del máximo de búferes del lector.
+            if !all || b.held.len() >= 6 {
+                break;
+            }
         }
-        Some(PreviewBuf { hwb, w, h, generation: self.generation })
+        out
     }
 
     pub fn generation(&self) -> u64 {

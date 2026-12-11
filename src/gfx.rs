@@ -39,6 +39,8 @@ pub struct PreviewStyle {
     pub rect: [f32; 4],
     pub ms: [f32; 3],
     pub mt: [f32; 3],
+    /// Tercera fila de la homografía (0, 0, 1 sin estabilizador).
+    pub mw: [f32; 3],
     pub peaking: bool,
     pub zebra: bool,
     pub peak_color: [f32; 3],
@@ -46,15 +48,19 @@ pub struct PreviewStyle {
     pub noise: f32,
 }
 
+/// La posición en la textura sale de una homografía (3 filas): con la fila de abajo (0, 0, 1) es
+/// el giro/recorte de siempre; con el estabilizador, además corrige el temblor. La división se
+/// hace por píxel, así la perspectiva queda exacta.
 const VS: &str = r#"#version 100
 attribute vec2 a_pos;
 attribute vec2 a_uv;
 uniform vec3 u_ms;
 uniform vec3 u_mt;
-varying highp vec2 v_st;
+uniform vec3 u_mw;
+varying highp vec3 v_h;
 void main() {
     vec3 p = vec3(a_uv, 1.0);
-    v_st = vec2(dot(u_ms, p), dot(u_mt, p));
+    v_h = vec3(dot(u_ms, p), dot(u_mt, p), dot(u_mw, p));
     gl_Position = vec4(a_pos, 0.0, 1.0);
 }
 "#;
@@ -74,11 +80,13 @@ uniform float u_peaking;
 uniform float u_zebra;
 uniform vec3 u_peak_color;
 uniform float u_noise;
-varying highp vec2 v_st;
+varying highp vec3 v_h;
+highp vec2 v_st;
 float luma(vec3 c) { return dot(c, vec3(0.299, 0.587, 0.114)); }
 float lt(vec2 o) { return luma(texture2D(u_tex, v_st + o * u_texel).rgb); }
 float lp(vec2 p) { return luma(texture2D(u_tex, p).rgb); }
 void main() {
+    v_st = v_h.xy / v_h.z;
     vec3 c = texture2D(u_tex, v_st).rgb;
     if (u_peaking > 0.5) {
         // Focus peaking (ver explicacion en Rust arriba): pendiente fina vs contraste total.
@@ -113,11 +121,21 @@ const FS_SAFE: &str = r#"#version 100
 #extension GL_OES_EGL_image_external : require
 precision mediump float;
 uniform samplerExternalOES u_tex;
-varying highp vec2 v_st;
+varying highp vec3 v_h;
 void main() {
-    gl_FragColor = vec4(texture2D(u_tex, v_st).rgb, 1.0);
+    gl_FragColor = vec4(texture2D(u_tex, v_h.xy / v_h.z).rgb, 1.0);
 }
 "#;
+
+const EGL_RECORDABLE_ANDROID: i32 = 0x3142;
+
+type PfnPresentationTime = unsafe extern "C" fn(*mut c_void, *mut c_void, i64) -> u32;
+
+/// Superficie de entrada del codificador de video (para grabar la imagen estabilizada).
+struct EncSurface {
+    surface: egl::Surface,
+    size: (i32, i32),
+}
 
 pub struct Gfx {
     egl: egl::Instance<egl::Static>,
@@ -133,6 +151,7 @@ pub struct Gfx {
     vbo: glow::Buffer,
     u_ms: Option<glow::UniformLocation>,
     u_mt: Option<glow::UniformLocation>,
+    u_mw: Option<glow::UniformLocation>,
     u_texel: Option<glow::UniformLocation>,
     u_peaking: Option<glow::UniformLocation>,
     u_zebra: Option<glow::UniformLocation>,
@@ -146,6 +165,9 @@ pub struct Gfx {
     fbo_tex: glow::Texture,
     fbo_size: (i32, i32),
     pub size: (i32, i32),
+    enc: Option<EncSurface>,
+    presentation_time: Option<PfnPresentationTime>,
+    pub recordable: bool,
 }
 
 impl Gfx {
@@ -169,12 +191,23 @@ impl Gfx {
             egl::OPENGL_ES3_BIT,
             egl::SURFACE_TYPE,
             egl::WINDOW_BIT,
+            EGL_RECORDABLE_ANDROID,
+            1,
             egl::NONE,
         ];
-        let config = egl
-            .choose_first_config(display, &attrs)
-            .map_err(|e| format!("EGL config: {e}"))?
-            .ok_or("No hay configuración EGL compatible")?;
+        // Primero una configuración que también sirva para dibujar en el codificador de video
+        // (estabilizador); si no hay, una normal.
+        let recordable = egl.choose_first_config(display, &attrs).ok().flatten();
+        let config = match recordable {
+            Some(c) => c,
+            None => {
+                let mut plain = attrs[..attrs.len() - 3].to_vec();
+                plain.push(egl::NONE);
+                egl.choose_first_config(display, &plain)
+                    .map_err(|e| format!("EGL config: {e}"))?
+                    .ok_or("No hay configuración EGL compatible")?
+            }
+        };
         let ctx_attrs = [egl::CONTEXT_CLIENT_VERSION, 3, egl::NONE];
         let context =
             egl.create_context(display, config, None, &ctx_attrs).map_err(|e| format!("Contexto GL: {e}"))?;
@@ -205,6 +238,9 @@ impl Gfx {
         let painter =
             egui_glow::Painter::new(gl.clone(), "", None, false).map_err(|e| format!("egui: {e}"))?;
 
+        let presentation_time = egl
+            .get_proc_address("eglPresentationTimeANDROID")
+            .map(|f| unsafe { std::mem::transmute::<extern "system" fn(), PfnPresentationTime>(f) });
         let ext = unsafe {
             let ci = egl.get_proc_address("eglCreateImageKHR");
             let di = egl.get_proc_address("eglDestroyImageKHR");
@@ -249,6 +285,7 @@ impl Gfx {
         };
         let u = |n: &str| unsafe { gl.get_uniform_location(prog, n) };
         let u_noise = u("u_noise");
+        let u_mw = u("u_mw");
         let (u_ms, u_mt, u_texel, u_peaking, u_zebra, u_tex, u_peak_color) =
             (u("u_ms"), u("u_mt"), u("u_texel"), u("u_peaking"), u("u_zebra"), u("u_tex"), u("u_peak_color"));
 
@@ -266,6 +303,7 @@ impl Gfx {
             vbo,
             u_ms,
             u_mt,
+            u_mw,
             u_texel,
             u_peaking,
             u_zebra,
@@ -279,6 +317,9 @@ impl Gfx {
             fbo_tex,
             fbo_size: (0, 0),
             size: (0, 0),
+            enc: None,
+            presentation_time,
+            recordable: recordable.is_some(),
         };
         g.update_size();
         Ok(g)
@@ -486,6 +527,7 @@ impl Gfx {
             gl.uniform_1_i32(self.u_tex.as_ref(), 0);
             gl.uniform_3_f32(self.u_ms.as_ref(), style.ms[0], style.ms[1], style.ms[2]);
             gl.uniform_3_f32(self.u_mt.as_ref(), style.mt[0], style.mt[1], style.mt[2]);
+            gl.uniform_3_f32(self.u_mw.as_ref(), style.mw[0], style.mw[1], style.mw[2]);
             gl.uniform_2_f32(self.u_texel.as_ref(), 1.0 / buf.w.max(1) as f32, 1.0 / buf.h.max(1) as f32);
             gl.uniform_1_f32(self.u_peaking.as_ref(), if style.peaking && !plain { 1.0 } else { 0.0 });
             gl.uniform_1_f32(self.u_zebra.as_ref(), if style.zebra && !plain { 1.0 } else { 0.0 });
@@ -506,6 +548,60 @@ impl Gfx {
         self.draw_quad(buf, style.rect, size, style, false)
     }
 
+    /// Empieza a dibujar en la superficie del codificador de video (grabación estabilizada).
+    pub fn attach_encoder(&mut self, window: *mut c_void) -> Result<(), String> {
+        self.detach_encoder();
+        if !self.recordable || self.presentation_time.is_none() {
+            return Err("La pantalla no permite dibujar en el video".into());
+        }
+        let s = unsafe {
+            self.egl.create_window_surface(self.display, self.config, window as egl::NativeWindowType, None)
+        }
+        .map_err(|e| format!("Superficie del video: {e}"))?;
+        let w = self.egl.query_surface(self.display, s, egl::WIDTH).unwrap_or(0);
+        let h = self.egl.query_surface(self.display, s, egl::HEIGHT).unwrap_or(0);
+        self.enc = Some(EncSurface { surface: s, size: (w, h) });
+        Ok(())
+    }
+
+    pub fn detach_encoder(&mut self) {
+        if let Some(e) = self.enc.take() {
+            // Que la superficie del video no quede activa al destruirla.
+            let _ = self.egl.make_current(self.display, self.surface, self.surface, Some(self.context));
+            let _ = self.egl.destroy_surface(self.display, e.surface);
+        }
+    }
+
+    pub fn has_encoder(&self) -> bool {
+        self.enc.is_some()
+    }
+
+    /// Dibuja un cuadro (con su homografía) en el codificador, con la marca de tiempo de la cámara.
+    pub fn draw_to_encoder(&mut self, buf: &PreviewBuf, style: &PreviewStyle, ts: i64) -> bool {
+        let Some((surface, size)) = self.enc.as_ref().map(|e| (e.surface, e.size)) else { return false };
+        if self.egl.make_current(self.display, Some(surface), Some(surface), Some(self.context)).is_err() {
+            return false;
+        }
+        let _ = self.egl.swap_interval(self.display, 0);
+        unsafe {
+            self.gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+            self.gl.viewport(0, 0, size.0, size.1);
+        }
+        let plain = PreviewStyle { peaking: false, zebra: false, ..*style };
+        let ok = self.draw_quad(buf, [0.0, 0.0, size.0 as f32, size.1 as f32], size, &plain, true);
+        if ok && let Some(pt) = self.presentation_time {
+            unsafe { pt(self.display.as_ptr(), surface.as_ptr(), ts) };
+        }
+        let swapped = ok && self.egl.swap_buffers(self.display, surface).is_ok();
+        // De vuelta a la pantalla.
+        let _ = self.egl.make_current(self.display, self.surface, self.surface, Some(self.context));
+        if self.surface.is_some() {
+            let _ = self.egl.swap_interval(self.display, 1);
+            unsafe { self.gl.viewport(0, 0, self.size.0, self.size.1) };
+        }
+        swapped
+    }
+
     /// Lupa: dibuja ampliada la zona de la vista previa con centro `c` (0..1) y medio tamaño
     /// `half` (en fracción de la vista previa) dentro del rectángulo `dst` (píxeles).
     pub fn draw_loupe(
@@ -520,7 +616,7 @@ impl Gfx {
         let (ax, bx) = (2.0 * half.0, c.0 - half.0);
         let (ay, by) = (2.0 * half.1, c.1 - half.1);
         let m = |r: [f32; 3]| [r[0] * ax, r[1] * ay, r[0] * bx + r[1] * by + r[2]];
-        let zoomed = PreviewStyle { rect: dst, ms: m(style.ms), mt: m(style.mt), ..*style };
+        let zoomed = PreviewStyle { rect: dst, ms: m(style.ms), mt: m(style.mt), mw: m(style.mw), ..*style };
         let size = self.size;
         self.draw_quad(buf, dst, size, &zoomed, false);
     }
@@ -613,6 +709,7 @@ impl Drop for Gfx {
             self.gl.delete_texture(self.fbo_tex);
         }
         self.painter.destroy();
+        self.detach_encoder();
         self.detach();
         let _ = self.egl.destroy_context(self.display, self.context);
         let _ = self.egl.terminate(self.display);
