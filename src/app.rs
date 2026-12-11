@@ -901,6 +901,8 @@ impl App {
                 // Balance propio (gris promedio, ver `analyze`); sin control de color, el modo más cálido.
                 match (info.manual_color(), self.uw_gains, self.live().cc_transform) {
                     (true, Some(g), Some(t)) => c.wb_manual = Some((g, t)),
+                    // Primero balance automático: de ahí salen las ganancias para empezar.
+                    (true, _, _) => c.awb = val::AWB_MODE_AUTO,
                     _ => {
                         c.awb = if info.awb_modes.contains(&val::AWB_MODE_SHADE) {
                             val::AWB_MODE_SHADE

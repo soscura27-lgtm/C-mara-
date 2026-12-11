@@ -1215,10 +1215,19 @@ fn bottom_controls(app: &mut App, ui: &mut Ui, video: bool, recording: bool) {
             app.actions.push(Action::HoldBurst(true));
         }
         ui.ctx().request_repaint_after(Duration::from_millis(50));
-    } else if app.shutter_down.take().is_some() && app.hold_requested {
-        app.hold_requested = false;
-        suppress_click = true;
-        app.actions.push(Action::HoldBurst(false));
+    } else if let Some(since) = app.shutter_down.take() {
+        if app.hold_requested {
+            app.hold_requested = false;
+            suppress_click = true;
+            app.actions.push(Action::HoldBurst(false));
+        } else if since.elapsed() > Duration::from_millis(750) && app.selftest.is_none() {
+            // Toque largo sin ráfaga (video o ráfaga apagada): egui ya no lo cuenta como toque,
+            // pero sí es un disparo si el dedo se soltó sobre el botón.
+            let over = ui.input(|i| i.pointer.latest_pos()).map(|p| rect.contains(p)).unwrap_or(false);
+            if over && !resp.clicked() {
+                app.actions.push(Action::Shutter);
+            }
+        }
     }
     let p = ui.painter();
     p.circle_stroke(c, 37.0, Stroke::new(4.0_f32, Color32::WHITE));
