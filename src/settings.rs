@@ -24,14 +24,8 @@ pub enum Scene {
 }
 
 impl Scene {
-    pub const ALL: [Scene; 6] = [
-        Scene::Auto,
-        Scene::Insects,
-        Scene::Moon,
-        Scene::Sunset,
-        Scene::Night,
-        Scene::Pro,
-    ];
+    pub const ALL: [Scene; 6] =
+        [Scene::Auto, Scene::Insects, Scene::Moon, Scene::Sunset, Scene::Night, Scene::Pro];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -78,7 +72,9 @@ impl Scene {
             (Scene::Night, Capture::Photo) => {
                 "Mantén el celular firme unos segundos mientras junta las tomas."
             }
-            (Scene::Night, Capture::Video) => "Más luz y menos ruido; el video puede verse un poco más lento.",
+            (Scene::Night, Capture::Video) => {
+                "Más luz y menos ruido; el video puede verse un poco más lento."
+            }
             (Scene::Pro, _) => "Controla ISO, velocidad, enfoque y balance de blancos.",
         }
     }
@@ -235,17 +231,14 @@ impl Settings {
 
     pub fn load(path: &Path) -> Settings {
         match std::fs::read_to_string(path) {
-            Ok(text) => serde_json::from_str::<Settings>(&text)
-                .map(|s| s.sanitized())
-                .unwrap_or_default(),
+            Ok(text) => serde_json::from_str::<Settings>(&text).map(|s| s.sanitized()).unwrap_or_default(),
             Err(_) => Settings::default(),
         }
     }
 
     /// Guarda de forma atómica (archivo temporal + rename) para no corromperlo si la app se cierra.
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
-        let text = serde_json::to_string_pretty(self)
-            .map_err(|e| std::io::Error::other(e.to_string()))?;
+        let text = serde_json::to_string_pretty(self).map_err(|e| std::io::Error::other(e.to_string()))?;
         let tmp = path.with_extension("tmp");
         std::fs::write(&tmp, text)?;
         std::fs::rename(&tmp, path)

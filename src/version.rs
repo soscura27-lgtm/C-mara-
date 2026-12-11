@@ -109,10 +109,7 @@ pub fn parse_latest_release(json: &str) -> Result<Release, String> {
         apk_name: apk.name.clone(),
         apk_size: apk.size,
         page_url: r.html_url,
-        published: r
-            .published_at
-            .map(|p| p.chars().take(10).collect())
-            .unwrap_or_default(),
+        published: r.published_at.map(|p| p.chars().take(10).collect()).unwrap_or_default(),
     })
 }
 

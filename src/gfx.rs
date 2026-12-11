@@ -119,13 +119,20 @@ impl Gfx {
         let display = unsafe { egl.get_display(egl::DEFAULT_DISPLAY) }.ok_or("Sin pantalla EGL")?;
         egl.initialize(display).map_err(|e| format!("EGL: {e}"))?;
         let attrs = [
-            egl::RED_SIZE, 8,
-            egl::GREEN_SIZE, 8,
-            egl::BLUE_SIZE, 8,
-            egl::ALPHA_SIZE, 0,
-            egl::DEPTH_SIZE, 0,
-            egl::RENDERABLE_TYPE, egl::OPENGL_ES3_BIT,
-            egl::SURFACE_TYPE, egl::WINDOW_BIT,
+            egl::RED_SIZE,
+            8,
+            egl::GREEN_SIZE,
+            8,
+            egl::BLUE_SIZE,
+            8,
+            egl::ALPHA_SIZE,
+            0,
+            egl::DEPTH_SIZE,
+            0,
+            egl::RENDERABLE_TYPE,
+            egl::OPENGL_ES3_BIT,
+            egl::SURFACE_TYPE,
+            egl::WINDOW_BIT,
             egl::NONE,
         ];
         let config = egl
@@ -133,13 +140,11 @@ impl Gfx {
             .map_err(|e| format!("EGL config: {e}"))?
             .ok_or("No hay configuración EGL compatible")?;
         let ctx_attrs = [egl::CONTEXT_CLIENT_VERSION, 3, egl::NONE];
-        let context = egl
-            .create_context(display, config, None, &ctx_attrs)
-            .map_err(|e| format!("Contexto GL: {e}"))?;
-        let surface = unsafe {
-            egl.create_window_surface(display, config, window as egl::NativeWindowType, None)
-        }
-        .map_err(|e| format!("Superficie: {e}"))?;
+        let context =
+            egl.create_context(display, config, None, &ctx_attrs).map_err(|e| format!("Contexto GL: {e}"))?;
+        let surface =
+            unsafe { egl.create_window_surface(display, config, window as egl::NativeWindowType, None) }
+                .map_err(|e| format!("Superficie: {e}"))?;
         egl.make_current(display, Some(surface), Some(surface), Some(context))
             .map_err(|e| format!("make_current: {e}"))?;
         let _ = egl.swap_interval(display, 1);
@@ -161,8 +166,8 @@ impl Gfx {
             })
         };
         let gl = Arc::new(gl);
-        let painter = egui_glow::Painter::new(gl.clone(), "", None, false)
-            .map_err(|e| format!("egui: {e}"))?;
+        let painter =
+            egui_glow::Painter::new(gl.clone(), "", None, false).map_err(|e| format!("egui: {e}"))?;
 
         let ext = unsafe {
             let ci = egl.get_proc_address("eglCreateImageKHR");
@@ -278,8 +283,7 @@ impl Gfx {
     pub fn attach(&mut self, window: *mut c_void) -> Result<(), String> {
         self.detach();
         let s = unsafe {
-            self.egl
-                .create_window_surface(self.display, self.config, window as egl::NativeWindowType, None)
+            self.egl.create_window_surface(self.display, self.config, window as egl::NativeWindowType, None)
         }
         .map_err(|e| format!("Superficie: {e}"))?;
         self.egl
@@ -314,9 +318,10 @@ impl Gfx {
 
     pub fn swap(&mut self) {
         if let Some(s) = self.surface
-            && let Err(e) = self.egl.swap_buffers(self.display, s) {
-                log::warn!("swap_buffers: {e}");
-            }
+            && let Err(e) = self.egl.swap_buffers(self.display, s)
+        {
+            log::warn!("swap_buffers: {e}");
+        }
     }
 
     /// Textura GL para el búfer de la cámara (se reutiliza: hay pocos búferes que se reciclan).
@@ -365,10 +370,11 @@ impl Gfx {
             (ext.target_texture)(TEXTURE_EXTERNAL_OES, image);
             gl.bind_texture(TEXTURE_EXTERNAL_OES, None);
             if self.cache.len() >= 10
-                && let Some(i) = self.cache.iter().enumerate().min_by_key(|(_, c)| c.last_use).map(|(i, _)| i) {
-                    let old = self.cache.swap_remove(i);
-                    self.free_cached(old);
-                }
+                && let Some(i) = self.cache.iter().enumerate().min_by_key(|(_, c)| c.last_use).map(|(i, _)| i)
+            {
+                let old = self.cache.swap_remove(i);
+                self.free_cached(old);
+            }
             self.cache.push(Cached { key, image, tex, last_use: frame });
             Some(tex)
         }
@@ -390,7 +396,14 @@ impl Gfx {
     }
 
     /// Dibuja la vista previa en el área indicada de la pantalla (o del FBO activo).
-    fn draw_quad(&mut self, buf: &PreviewBuf, rect: [f32; 4], target: (i32, i32), style: &PreviewStyle, plain: bool) -> bool {
+    fn draw_quad(
+        &mut self,
+        buf: &PreviewBuf,
+        rect: [f32; 4],
+        target: (i32, i32),
+        style: &PreviewStyle,
+        plain: bool,
+    ) -> bool {
         let Some(tex) = self.texture_for(buf) else { return false };
         let (tw, th) = (target.0 as f32, target.1 as f32);
         let x0 = rect[0] / tw * 2.0 - 1.0;
@@ -474,7 +487,15 @@ impl Gfx {
             let ok = self.draw_quad(buf, [0.0, 0.0, w as f32, h as f32], (w, h), style, true);
             let mut px = vec![0u8; (w * h * 4) as usize];
             if ok {
-                gl.read_pixels(0, 0, w, h, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelPackData::Slice(Some(&mut px)));
+                gl.read_pixels(
+                    0,
+                    0,
+                    w,
+                    h,
+                    glow::RGBA,
+                    glow::UNSIGNED_BYTE,
+                    glow::PixelPackData::Slice(Some(&mut px)),
+                );
             }
             gl.bind_framebuffer(glow::FRAMEBUFFER, None);
             gl.viewport(0, 0, self.size.0, self.size.1);

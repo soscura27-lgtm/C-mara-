@@ -22,9 +22,7 @@ pub struct Stamp {
 
 impl Stamp {
     pub fn now() -> Stamp {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default();
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
         let secs = now.as_secs() as libc::time_t;
         let mut tm: libc::tm = unsafe { std::mem::zeroed() };
         unsafe { libc::localtime_r(&secs, &mut tm) };
@@ -80,7 +78,9 @@ impl Saver {
                 match job {
                     Job::Photo { name, bytes, date_ms } => {
                         match android::media_save_bytes(&name, "image/jpeg", &bytes, date_ms) {
-                            Ok(uri) => bus.send(AppEvent::Saved { uri, mime: "image/jpeg", video: false, name }),
+                            Ok(uri) => {
+                                bus.send(AppEvent::Saved { uri, mime: "image/jpeg", video: false, name })
+                            }
                             Err(e) => bus.send(AppEvent::Error(format!("No se guardó la foto: {e}"))),
                         }
                     }

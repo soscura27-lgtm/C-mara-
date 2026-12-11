@@ -46,9 +46,7 @@ pub fn attach_thread() {
 }
 
 /// Ejecuta `f` con un entorno JNI y la actividad. Limpia cualquier excepción de Java.
-pub fn with_env<R>(
-    f: impl FnOnce(&mut JNIEnv, &JObject) -> jni::errors::Result<R>,
-) -> Result<R, String> {
+pub fn with_env<R>(f: impl FnOnce(&mut JNIEnv, &JObject) -> jni::errors::Result<R>) -> Result<R, String> {
     let vm = JVM.get().ok_or_else(|| "JNI sin inicializar".to_string())?;
     let act = ACTIVITY.get().ok_or_else(|| "Sin actividad".to_string())?;
     let mut env = vm.attach_current_thread().map_err(|e| e.to_string())?;
@@ -61,12 +59,13 @@ pub fn with_env<R>(
                 if let Ok(ex) = env.exception_occurred() {
                     let _ = env.exception_clear();
                     if let Ok(s) = env.call_method(&ex, "toString", "()Ljava/lang/String;", &[])
-                        && let Ok(obj) = s.l() {
-                            let js = JString::from(obj);
-                            if let Ok(t) = env.get_string(&js) {
-                                msg = t.into();
-                            }
+                        && let Ok(obj) = s.l()
+                    {
+                        let js = JString::from(obj);
+                        if let Ok(t) = env.get_string(&js) {
+                            msg = t.into();
                         }
+                    }
                 }
                 let _ = env.exception_clear();
             }
@@ -163,7 +162,10 @@ pub fn request_permissions(app: &AndroidApp, perms: &[&str]) {
     }));
 }
 
-fn start_activity_with(app: &AndroidApp, build: impl FnOnce(&mut JNIEnv, &JObject) -> jni::errors::Result<()> + Send + 'static) {
+fn start_activity_with(
+    app: &AndroidApp,
+    build: impl FnOnce(&mut JNIEnv, &JObject) -> jni::errors::Result<()> + Send + 'static,
+) {
     app.run_on_java_main_thread(Box::new(move || {
         let _ = with_env(|env, act| build(env, act));
     }));
@@ -179,8 +181,18 @@ pub fn open_app_settings(app: &AndroidApp) {
     start_activity_with(app, move |env, act| {
         let intent = new_intent(env, "android.settings.APPLICATION_DETAILS_SETTINGS")?;
         let uri = uri_parse(env, &format!("package:{pkg}"))?;
-        env.call_method(&intent, "setData", "(Landroid/net/Uri;)Landroid/content/Intent;", &[JValue::Object(&uri)])?;
-        env.call_method(&intent, "addFlags", "(I)Landroid/content/Intent;", &[JValue::Int(FLAG_ACTIVITY_NEW_TASK)])?;
+        env.call_method(
+            &intent,
+            "setData",
+            "(Landroid/net/Uri;)Landroid/content/Intent;",
+            &[JValue::Object(&uri)],
+        )?;
+        env.call_method(
+            &intent,
+            "addFlags",
+            "(I)Landroid/content/Intent;",
+            &[JValue::Int(FLAG_ACTIVITY_NEW_TASK)],
+        )?;
         env.call_method(act, "startActivity", "(Landroid/content/Intent;)V", &[JValue::Object(&intent)])?;
         Ok(())
     });
@@ -191,7 +203,12 @@ pub fn open_url(app: &AndroidApp, url: &str) {
     start_activity_with(app, move |env, act| {
         let intent = new_intent(env, "android.intent.action.VIEW")?;
         let uri = uri_parse(env, &url)?;
-        env.call_method(&intent, "setData", "(Landroid/net/Uri;)Landroid/content/Intent;", &[JValue::Object(&uri)])?;
+        env.call_method(
+            &intent,
+            "setData",
+            "(Landroid/net/Uri;)Landroid/content/Intent;",
+            &[JValue::Object(&uri)],
+        )?;
         env.call_method(act, "startActivity", "(Landroid/content/Intent;)V", &[JValue::Object(&intent)])?;
         Ok(())
     });
@@ -293,7 +310,12 @@ fn resolver<'a>(env: &mut JNIEnv<'a>, act: &JObject) -> jni::errors::Result<JObj
 }
 
 /// Crea un archivo pendiente en DCIM/Lente y regresa su Uri y un descriptor abierto para escribir.
-pub fn media_create(video: bool, name: &str, mime: &str, date_ms: i64) -> Result<(GlobalRef, OwnedFd), String> {
+pub fn media_create(
+    video: bool,
+    name: &str,
+    mime: &str,
+    date_ms: i64,
+) -> Result<(GlobalRef, OwnedFd), String> {
     let (uri, fd) = with_env(|env, act| {
         let class = if video {
             "android/provider/MediaStore$Video$Media"
@@ -302,7 +324,12 @@ pub fn media_create(video: bool, name: &str, mime: &str, date_ms: i64) -> Result
         };
         let vol = jstr(env, "external_primary")?;
         let collection = env
-            .call_static_method(class, "getContentUri", "(Ljava/lang/String;)Landroid/net/Uri;", &[JValue::Object(&vol)])?
+            .call_static_method(
+                class,
+                "getContentUri",
+                "(Ljava/lang/String;)Landroid/net/Uri;",
+                &[JValue::Object(&vol)],
+            )?
             .l()?;
         let cv = content_values(env)?;
         cv_put_str(env, &cv, "_display_name", name)?;
@@ -351,7 +378,12 @@ pub fn media_publish(uri: &GlobalRef) -> Result<(), String> {
             &cr,
             "update",
             "(Landroid/net/Uri;Landroid/content/ContentValues;Ljava/lang/String;[Ljava/lang/String;)I",
-            &[JValue::Object(uri.as_obj()), JValue::Object(&cv), JValue::Object(&null), JValue::Object(&null)],
+            &[
+                JValue::Object(uri.as_obj()),
+                JValue::Object(&cv),
+                JValue::Object(&null),
+                JValue::Object(&null),
+            ],
         )?;
         Ok(())
     })
@@ -392,7 +424,12 @@ pub fn vibrate_click() {
     let _ = with_env(|env, act| {
         let name = jstr(env, "vibrator")?;
         let vib = env
-            .call_method(act, "getSystemService", "(Ljava/lang/String;)Ljava/lang/Object;", &[JValue::Object(&name)])?
+            .call_method(
+                act,
+                "getSystemService",
+                "(Ljava/lang/String;)Ljava/lang/Object;",
+                &[JValue::Object(&name)],
+            )?
             .l()?;
         if vib.is_null() {
             return Ok(());
@@ -428,9 +465,10 @@ pub fn sound_init(app: &AndroidApp) {
             env.new_global_ref(&s)
         });
         if let Ok(g) = r
-            && let Ok(mut slot) = SOUND.lock() {
-                *slot = Some(g);
-            }
+            && let Ok(mut slot) = SOUND.lock()
+        {
+            *slot = Some(g);
+        }
     }));
 }
 
@@ -488,17 +526,23 @@ pub fn http_get(url: &str, accept: &str) -> Result<(i32, Vec<u8>), String> {
             env.call_method(&stream, "close", "()V", &[])?;
         }
         if let Ok(http) = env.is_instance_of(&conn, "java/net/HttpURLConnection")
-            && http {
-                env.call_method(&conn, "disconnect", "()V", &[])?;
-            }
+            && http
+        {
+            env.call_method(&conn, "disconnect", "()V", &[])?;
+        }
         Ok((code, body))
     })
 }
 
 fn download_manager<'a>(env: &mut JNIEnv<'a>, act: &JObject) -> jni::errors::Result<JObject<'a>> {
     let name = jstr(env, "download")?;
-    env.call_method(act, "getSystemService", "(Ljava/lang/String;)Ljava/lang/Object;", &[JValue::Object(&name)])?
-        .l()
+    env.call_method(
+        act,
+        "getSystemService",
+        "(Ljava/lang/String;)Ljava/lang/Object;",
+        &[JValue::Object(&name)],
+    )?
+    .l()
 }
 
 /// Descarga con el DownloadManager del sistema (muestra su propia notificación).
@@ -559,9 +603,19 @@ pub fn download_query(id: i64) -> Result<(i32, i64, i64), String> {
         let q = env.new_object("android/app/DownloadManager$Query", "()V", &[])?;
         let ids = env.new_long_array(1)?;
         env.set_long_array_region(&ids, 0, &[id])?;
-        env.call_method(&q, "setFilterById", "([J)Landroid/app/DownloadManager$Query;", &[JValue::Object(&ids)])?;
+        env.call_method(
+            &q,
+            "setFilterById",
+            "([J)Landroid/app/DownloadManager$Query;",
+            &[JValue::Object(&ids)],
+        )?;
         let cursor = env
-            .call_method(&dm, "query", "(Landroid/app/DownloadManager$Query;)Landroid/database/Cursor;", &[JValue::Object(&q)])?
+            .call_method(
+                &dm,
+                "query",
+                "(Landroid/app/DownloadManager$Query;)Landroid/database/Cursor;",
+                &[JValue::Object(&q)],
+            )?
             .l()?;
         if cursor.is_null() {
             return Ok((0, 0, 0));
@@ -570,7 +624,8 @@ pub fn download_query(id: i64) -> Result<(i32, i64, i64), String> {
         if env.call_method(&cursor, "moveToFirst", "()Z", &[])?.z()? {
             let col = |env: &mut JNIEnv, name: &str| -> jni::errors::Result<i32> {
                 let n = jstr(env, name)?;
-                env.call_method(&cursor, "getColumnIndex", "(Ljava/lang/String;)I", &[JValue::Object(&n)])?.i()
+                env.call_method(&cursor, "getColumnIndex", "(Ljava/lang/String;)I", &[JValue::Object(&n)])?
+                    .i()
             };
             let c_status = col(env, "status")?;
             let c_sofar = col(env, "bytes_so_far")?;
@@ -598,7 +653,8 @@ pub fn download_remove(id: i64) {
 /// ¿Ya tiene permiso para instalar apps de fuentes desconocidas?
 pub fn can_install_packages() -> bool {
     with_env(|env, act| {
-        let pm = env.call_method(act, "getPackageManager", "()Landroid/content/pm/PackageManager;", &[])?.l()?;
+        let pm =
+            env.call_method(act, "getPackageManager", "()Landroid/content/pm/PackageManager;", &[])?.l()?;
         env.call_method(&pm, "canRequestPackageInstalls", "()Z", &[])?.z()
     })
     .unwrap_or(false)
@@ -609,7 +665,12 @@ pub fn open_install_permission(app: &AndroidApp) {
     start_activity_with(app, move |env, act| {
         let intent = new_intent(env, "android.settings.MANAGE_UNKNOWN_APP_SOURCES")?;
         let uri = uri_parse(env, &format!("package:{pkg}"))?;
-        env.call_method(&intent, "setData", "(Landroid/net/Uri;)Landroid/content/Intent;", &[JValue::Object(&uri)])?;
+        env.call_method(
+            &intent,
+            "setData",
+            "(Landroid/net/Uri;)Landroid/content/Intent;",
+            &[JValue::Object(&uri)],
+        )?;
         env.call_method(act, "startActivity", "(Landroid/content/Intent;)V", &[JValue::Object(&intent)])?;
         Ok(())
     });

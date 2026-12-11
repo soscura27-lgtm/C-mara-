@@ -4,8 +4,8 @@
 use crate::android;
 use crate::bus::{AppEvent, Bus};
 use crate::camera::{
-    self, Af, CamInfo, CameraCtl, Controls, JpegSink, PipelineCfg, PreviewBuf, Purpose, Shared, Still, YuvReader,
-    YuvSink, val,
+    self, Af, CamInfo, CameraCtl, Controls, JpegSink, PipelineCfg, PreviewBuf, Purpose, Shared, Still,
+    YuvReader, YuvSink, val,
 };
 use crate::exif::ExifInfo;
 use crate::gfx::{Gfx, PreviewStyle};
@@ -141,6 +141,8 @@ pub struct Layout {
     pub scenes: egui::Rect,
     pub modes: egui::Rect,
     pub shutter: egui::Pos2,
+    /// Línea más baja de la vista previa que no tapan las escenas (para botones encima del video).
+    pub overlay_bottom: f32,
 }
 
 pub struct App {
@@ -277,6 +279,7 @@ impl App {
                 scenes: screen0,
                 modes: screen0,
                 shutter: egui::Pos2::ZERO,
+                overlay_bottom: 800.0,
             },
         }
     }
@@ -313,9 +316,10 @@ impl App {
 
     fn save_settings(&self) {
         if let Some(p) = &self.settings_path
-            && let Err(e) = self.settings.save(p) {
-                log::warn!("No se guardaron los ajustes: {e}");
-            }
+            && let Err(e) = self.settings.save(p)
+        {
+            log::warn!("No se guardaron los ajustes: {e}");
+        }
     }
 
     fn update_ppp(&mut self) {
@@ -417,9 +421,10 @@ impl App {
     fn camera_index(&self) -> Option<usize> {
         let cam = self.cam.as_ref()?;
         if let Some(i) = self.selected_cam
-            && cam.cams.get(i).map(|c| c.is_front() == self.settings.front).unwrap_or(false) {
-                return Some(i);
-            }
+            && cam.cams.get(i).map(|c| c.is_front() == self.settings.front).unwrap_or(false)
+        {
+            return Some(i);
+        }
         cam.default_index(self.settings.front)
     }
 
@@ -443,7 +448,8 @@ impl App {
 
     pub fn record_fps(&self, info: &CamInfo) -> i32 {
         let (w, h) = self.record_size(info);
-        let want = if self.settings.video_kind == VideoKind::SlowMo { 60 } else { self.settings.video_fps as i32 };
+        let want =
+            if self.settings.video_kind == VideoKind::SlowMo { 60 } else { self.settings.video_fps as i32 };
         if want == 60 && info.supports_fps(w, h, 60) { 60 } else { 30 }
     }
 
@@ -586,7 +592,9 @@ impl App {
         };
         let ctl = self.controls(&info, purpose);
         let changed = self.applied.as_ref().map(|(c, p)| c != &ctl || *p != purpose).unwrap_or(true);
-        if force || (changed && (self.applied.is_none() || self.applied_at.elapsed() > Duration::from_millis(35))) {
+        if force
+            || (changed && (self.applied.is_none() || self.applied_at.elapsed() > Duration::from_millis(35)))
+        {
             let Some(cam) = self.cam.as_mut() else { return };
             match cam.set_repeating(&ctl, purpose) {
                 Ok(()) => {
@@ -619,11 +627,8 @@ impl App {
             jpeg_quality: s.jpeg_quality,
             ..Controls::default()
         };
-        c.flash = if video {
-            if s.flash == Flash::Torch { Flash::Torch } else { Flash::Off }
-        } else {
-            s.flash
-        };
+        c.flash =
+            if video { if s.flash == Flash::Torch { Flash::Torch } else { Flash::Off } } else { s.flash };
         if let Some(f) = &self.focus {
             c.point = Some(f.stream);
             c.af = Af::Single;
@@ -643,9 +648,11 @@ impl App {
                 } else {
                     c.ev = info.ae_comp.0.max(Self::ev_steps(info, -3.0)) + self.ev;
                     if self.focus.is_none()
-                        && let Some(uv) = self.analysis.bright_uv {
-                            c.point = Some(camera::screen_to_stream(uv.0, uv.1, info.orientation, info.is_front()));
-                        }
+                        && let Some(uv) = self.analysis.bright_uv
+                    {
+                        c.point =
+                            Some(camera::screen_to_stream(uv.0, uv.1, info.orientation, info.is_front()));
+                    }
                 }
                 if info.can_manual_focus() && self.focus.is_none() {
                     c.af = Af::Manual(0.0);
@@ -659,12 +666,7 @@ impl App {
             }
             Scene::Night => {
                 if !video {
-                    c.fps = info
-                        .fps_ranges
-                        .iter()
-                        .filter(|r| r.1 <= 30)
-                        .min_by_key(|r| (r.0, -r.1))
-                        .copied();
+                    c.fps = info.fps_ranges.iter().filter(|r| r.1 <= 30).min_by_key(|r| (r.0, -r.1)).copied();
                 }
                 c.high_quality = true;
                 if video {
@@ -762,9 +764,11 @@ impl App {
             self.start_stack(&info);
             return;
         }
-        let count = if self.settings.scene == Scene::Insects { self.settings.burst_count.max(1) as usize } else { 1 };
+        let count =
+            if self.settings.scene == Scene::Insects { self.settings.burst_count.max(1) as usize } else { 1 };
         let ctl = self.controls(&info, Purpose::Preview);
-        let flash_needed = matches!(self.settings.flash, Flash::Auto | Flash::On) && info.flash && ctl.manual.is_none();
+        let flash_needed =
+            matches!(self.settings.flash, Flash::Auto | Flash::On) && info.flash && ctl.manual.is_none();
         if flash_needed {
             let mut c = ctl;
             c.ae_trigger = val::AE_PRECAPTURE_START;
@@ -773,10 +777,11 @@ impl App {
                 c.af_trigger = val::AF_TRIGGER_START;
             }
             if let Some(cam) = self.cam.as_mut()
-                && let Err(e) = cam.capture(&[(c, Purpose::Preview)]) {
-                    self.toast(e);
-                    return;
-                }
+                && let Err(e) = cam.capture(&[(c, Purpose::Preview)])
+            {
+                self.toast(e);
+                return;
+            }
             self.shot = Shot::Precapture { since: Instant::now(), count, af_locked };
         } else {
             self.fire_jpeg(count, false);
@@ -791,7 +796,8 @@ impl App {
             return;
         }
         let mut c = self.controls(&info, Purpose::Still);
-        c.jpeg_orientation = camera::jpeg_orientation(info.orientation, self.device_orientation(), info.is_front());
+        c.jpeg_orientation =
+            camera::jpeg_orientation(info.orientation, self.device_orientation(), info.is_front());
         // Insectos: velocidad rápida para congelar el movimiento (si el sensor lo permite).
         if self.settings.scene == Scene::Insects && info.manual_sensor() && c.manual.is_none() {
             let live = self.live();
@@ -883,7 +889,11 @@ impl App {
             model,
             software: format!("Lente {}", crate::version::CURRENT),
             datetime: st.exif(),
-            orientation_deg: camera::jpeg_orientation(info.orientation, self.device_orientation(), info.is_front()),
+            orientation_deg: camera::jpeg_orientation(
+                info.orientation,
+                self.device_orientation(),
+                info.is_front(),
+            ),
             exposure_ns: Some(exposure),
             iso: c.manual.map(|m| m.1).or(Some(iso_ae)),
             f_number: Some(info.aperture),
@@ -927,23 +937,34 @@ impl App {
                     val::AF_STATE_FOCUSED_LOCKED | val::AF_STATE_NOT_FOCUSED_LOCKED | val::AF_STATE_INACTIVE
                 );
                 let waited = since.elapsed();
-                if (waited > Duration::from_millis(250) && ae_ok && af_ok && live.ae_state != val::AE_STATE_PRECAPTURE)
+                if (waited > Duration::from_millis(250)
+                    && ae_ok
+                    && af_ok
+                    && live.ae_state != val::AE_STATE_PRECAPTURE)
                     || waited > Duration::from_millis(1600)
                 {
                     self.fire_jpeg(count, af_locked);
                 }
             }
-            Shot::Capturing { since, .. } if since.elapsed() > Duration::from_secs(8) => self.shot = Shot::Idle,
-            Shot::Stacking { since, .. } if !self.stackw.is_busy() && since.elapsed() > Duration::from_secs(1) => {
+            Shot::Capturing { since, .. } if since.elapsed() > Duration::from_secs(8) => {
+                self.shot = Shot::Idle
+            }
+            Shot::Stacking { since, .. }
+                if !self.stackw.is_busy() && since.elapsed() > Duration::from_secs(1) =>
+            {
                 self.shot = Shot::Idle
             }
             _ => {}
         }
         // El enfoque por toque vuelve a automático tras unos segundos (salvo si está bloqueado).
         if let Some(f) = self.focus
-            && !f.locked && f.at.elapsed() > Duration::from_secs(8) && matches!(self.shot, Shot::Idle) && !self.is_recording() {
-                self.focus = None;
-            }
+            && !f.locked
+            && f.at.elapsed() > Duration::from_secs(8)
+            && matches!(self.shot, Shot::Idle)
+            && !self.is_recording()
+        {
+            self.focus = None;
+        }
     }
 
     // ------------------------------------------------------------------ Video
@@ -971,7 +992,11 @@ impl App {
             audio: self.settings.audio,
             kind: self.settings.video_kind,
             timelapse_factor: self.settings.timelapse_factor,
-            orientation: camera::jpeg_orientation(info.orientation, self.device_orientation(), info.is_front()),
+            orientation: camera::jpeg_orientation(
+                info.orientation,
+                self.device_orientation(),
+                info.is_front(),
+            ),
             clock_boottime: info.ts_realtime,
         };
         match Recorder::start(cfg, self.bus.clone()) {
@@ -996,13 +1021,14 @@ impl App {
         }
         // Primero la cámara deja de mandar cuadros al codificador.
         if let (Some(info), Some(cam)) = (self.info().cloned(), self.cam.as_ref())
-            && cam.has_session() {
-                let ctl = self.controls(&info, Purpose::Preview);
-                if let Some(cam) = self.cam.as_mut() {
-                    let _ = cam.set_repeating(&ctl, Purpose::Preview);
-                }
-                self.applied = Some((ctl, Purpose::Preview));
+            && cam.has_session()
+        {
+            let ctl = self.controls(&info, Purpose::Preview);
+            if let Some(cam) = self.cam.as_mut() {
+                let _ = cam.set_repeating(&ctl, Purpose::Preview);
             }
+            self.applied = Some((ctl, Purpose::Preview));
+        }
         if let Some(r) = self.rec.as_mut() {
             r.stop();
         }
@@ -1042,7 +1068,11 @@ impl App {
                 lumas.push(l);
                 sr += r;
                 sb += b;
-                if y < h / 2 { top += l } else { bottom += l }
+                if y < h / 2 {
+                    top += l
+                } else {
+                    bottom += l
+                }
                 let bin = ((l / 256.0) * a.hist.len() as f32) as usize;
                 a.hist[bin.min(a.hist.len() - 1)] += 1.0;
             }
@@ -1080,43 +1110,44 @@ impl App {
         // Lazo de exposición de la luna (con control manual del sensor).
         if self.settings.scene == Scene::Moon
             && let Some(info) = self.info().cloned()
-                && info.manual_sensor() && a.max > 30.0 {
-                    let step = if info.ae_step > 0.0 { info.ae_step } else { 1.0 / 3.0 };
-                    let target = (205.0 * 2f32.powf(self.ev as f32 * step * 0.5)).clamp(80.0, 245.0);
-                    let cur = a.p_bright.max(1.0);
-                    let mut k = (target / cur).powf(1.6).clamp(0.5, 1.8);
-                    if cur >= 252.0 {
-                        k = 0.55;
-                    }
-                    if (k - 1.0).abs() > 0.06 {
-                        let max_t = info.exposure.1.min(50_000_000);
-                        self.moon_exp = ((self.moon_exp as f32 * k) as i64).clamp(info.exposure.0, max_t);
-                    }
-                }
+            && info.manual_sensor()
+            && a.max > 30.0
+        {
+            let step = if info.ae_step > 0.0 { info.ae_step } else { 1.0 / 3.0 };
+            let target = (205.0 * 2f32.powf(self.ev as f32 * step * 0.5)).clamp(80.0, 245.0);
+            let cur = a.p_bright.max(1.0);
+            let mut k = (target / cur).powf(1.6).clamp(0.5, 1.8);
+            if cur >= 252.0 {
+                k = 0.55;
+            }
+            if (k - 1.0).abs() > 0.06 {
+                let max_t = info.exposure.1.min(50_000_000);
+                self.moon_exp = ((self.moon_exp as f32 * k) as i64).clamp(info.exposure.0, max_t);
+            }
+        }
 
         // Sugerencias de escena (solo en Auto).
-        let suggested = if self.settings.suggestions && self.settings.scene == Scene::Auto && !self.is_recording() {
-            let live = self.live();
-            if a.dark_frac > 0.80 && a.max > 170.0 && a.bright_frac > 0.0005 && a.bright_frac < 0.12 {
-                Some(Scene::Moon)
-            } else if a.mean < 40.0 || (live.iso >= 1600 && live.exposure_ns >= 30_000_000) {
-                Some(Scene::Night)
-            } else if a.warm > 1.35 && a.mean > 50.0 && a.mean < 200.0 && a.top_vs_bottom > 1.1 {
-                Some(Scene::Sunset)
-            } else if live.focus_dist >= 6.0
-                && matches!(live.af_state, val::AF_STATE_PASSIVE_FOCUSED | val::AF_STATE_FOCUSED_LOCKED)
-            {
-                Some(Scene::Insects)
+        let suggested =
+            if self.settings.suggestions && self.settings.scene == Scene::Auto && !self.is_recording() {
+                let live = self.live();
+                if a.dark_frac > 0.80 && a.max > 170.0 && a.bright_frac > 0.0005 && a.bright_frac < 0.12 {
+                    Some(Scene::Moon)
+                } else if a.mean < 40.0 || (live.iso >= 1600 && live.exposure_ns >= 30_000_000) {
+                    Some(Scene::Night)
+                } else if a.warm > 1.35 && a.mean > 50.0 && a.mean < 200.0 && a.top_vs_bottom > 1.1 {
+                    Some(Scene::Sunset)
+                } else if live.focus_dist >= 6.0
+                    && matches!(live.af_state, val::AF_STATE_PASSIVE_FOCUSED | val::AF_STATE_FOCUSED_LOCKED)
+                {
+                    Some(Scene::Insects)
+                } else {
+                    None
+                }
             } else {
                 None
-            }
-        } else {
-            None
-        };
-        let dismissed = self
-            .dismissed
-            .filter(|(_, at)| at.elapsed() < Duration::from_secs(90))
-            .map(|(s, _)| s);
+            };
+        let dismissed =
+            self.dismissed.filter(|(_, at)| at.elapsed() < Duration::from_secs(90)).map(|(s, _)| s);
         match (suggested, self.suggestion) {
             (Some(s), _) if Some(s) == dismissed => self.suggestion = None,
             (Some(s), Some((cur, _))) if cur == s => {}
@@ -1192,7 +1223,11 @@ impl App {
                         _ => 0,
                     };
                     let t = self.settings.timer_s;
-                    self.toast(if t == 0 { "Temporizador apagado".to_string() } else { format!("Temporizador: {t} s") });
+                    self.toast(if t == 0 {
+                        "Temporizador apagado".to_string()
+                    } else {
+                        format!("Temporizador: {t} s")
+                    });
                     self.save_settings();
                 }
                 Action::ToggleGrid => {
@@ -1204,7 +1239,9 @@ impl App {
                         use crate::settings::VideoRes::*;
                         let info = self.info().cloned();
                         let can = |r: crate::settings::VideoRes| {
-                            info.as_ref().map(|i| i.sizes(camera::FMT_PRIVATE).contains(&r.size())).unwrap_or(false)
+                            info.as_ref()
+                                .map(|i| i.sizes(camera::FMT_PRIVATE).contains(&r.size()))
+                                .unwrap_or(false)
                         };
                         let order = [Fhd1080, Uhd2160, Hd720];
                         let cur = order.iter().position(|r| *r == self.settings.video_res).unwrap_or(0);
@@ -1226,13 +1263,19 @@ impl App {
                         self.settings.video_kind = match self.settings.video_kind {
                             VideoKind::Normal => VideoKind::Timelapse,
                             VideoKind::Timelapse => {
-                                if self.slowmo_supported() { VideoKind::SlowMo } else { VideoKind::Normal }
+                                if self.slowmo_supported() {
+                                    VideoKind::SlowMo
+                                } else {
+                                    VideoKind::Normal
+                                }
                             }
                             VideoKind::SlowMo => VideoKind::Normal,
                         };
                         let msg = match self.settings.video_kind {
                             VideoKind::Normal => "Video normal".to_string(),
-                            VideoKind::Timelapse => format!("Timelapse ×{} (sin sonido)", self.settings.timelapse_factor),
+                            VideoKind::Timelapse => {
+                                format!("Timelapse ×{} (sin sonido)", self.settings.timelapse_factor)
+                            }
                             VideoKind::SlowMo => "Cámara lenta ×2 (60 cps, sin sonido)".to_string(),
                         };
                         self.toast(msg);
@@ -1332,7 +1375,8 @@ impl App {
 
     fn compute_layout(&self, w_px: i32, h_px: i32) -> Layout {
         let ppp = self.ppp;
-        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(w_px as f32 / ppp, h_px as f32 / ppp));
+        let screen =
+            egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(w_px as f32 / ppp, h_px as f32 / ppp));
         let cr = self.app.content_rect();
         let mut safe = screen;
         if cr.right > cr.left && cr.bottom > cr.top {
@@ -1345,8 +1389,14 @@ impl App {
         let top_bar = egui::Rect::from_min_size(safe.min, egui::vec2(safe.width(), 52.0));
         let aspect = if self.settings.capture == Capture::Video { 16.0 / 9.0 } else { 4.0 / 3.0 };
         let shutter = egui::pos2(safe.center().x, safe.max.y - 72.0);
-        let modes = egui::Rect::from_center_size(egui::pos2(safe.center().x, shutter.y - 70.0), egui::vec2(safe.width(), 34.0));
-        let scenes = egui::Rect::from_center_size(egui::pos2(safe.center().x, modes.center().y - 52.0), egui::vec2(safe.width(), 58.0));
+        let modes = egui::Rect::from_center_size(
+            egui::pos2(safe.center().x, shutter.y - 70.0),
+            egui::vec2(safe.width(), 34.0),
+        );
+        let scenes = egui::Rect::from_center_size(
+            egui::pos2(safe.center().x, modes.center().y - 52.0),
+            egui::vec2(safe.width(), 58.0),
+        );
         let mut pw = safe.width();
         let mut ph = pw * aspect;
         let avail = safe.max.y - top_bar.max.y;
@@ -1354,8 +1404,12 @@ impl App {
             ph = avail;
             pw = ph / aspect;
         }
-        let preview = egui::Rect::from_min_size(egui::pos2(safe.center().x - pw / 2.0, top_bar.max.y), egui::vec2(pw, ph));
-        Layout { screen, safe, top_bar, preview, scenes, modes, shutter }
+        let preview = egui::Rect::from_min_size(
+            egui::pos2(safe.center().x - pw / 2.0, top_bar.max.y),
+            egui::vec2(pw, ph),
+        );
+        let overlay_bottom = preview.max.y.min(scenes.min.y - 6.0);
+        Layout { screen, safe, top_bar, preview, scenes, modes, shutter, overlay_bottom }
     }
 
     fn render(&mut self) {
@@ -1386,7 +1440,9 @@ impl App {
                     rect: [r.min.x * ppp, r.min.y * ppp, r.width() * ppp, r.height() * ppp],
                     ms,
                     mt,
-                    peaking: self.settings.peaking || scene == Scene::Insects || (scene == Scene::Pro && self.pro.focus.is_some()),
+                    peaking: self.settings.peaking
+                        || scene == Scene::Insects
+                        || (scene == Scene::Pro && self.pro.focus.is_some()),
                     zebra: self.settings.zebra,
                 };
                 if self.screen == Screen::Camera {
@@ -1484,7 +1540,9 @@ impl App {
     fn on_key(&mut self, k: &KeyEvent) -> InputStatus {
         match k.key_code() {
             Keycode::VolumeUp | Keycode::VolumeDown | Keycode::Camera
-                if self.settings.volume_shutter && self.screen == Screen::Camera && self.perm == Perm::Granted =>
+                if self.settings.volume_shutter
+                    && self.screen == Screen::Camera
+                    && self.perm == Perm::Granted =>
             {
                 if k.action() == KeyAction::Down && k.repeat_count() == 0 {
                     self.actions.push(Action::Shutter);
@@ -1559,10 +1617,14 @@ impl App {
                 }
                 AppEvent::UpdateChanged => {
                     if let UpdState::Available(r) = self.updater.get()
-                        && !self.update_announced {
-                            self.update_announced = true;
-                            self.toast(format!("Hay una versión nueva: {}. Ve a Ajustes ▸ Actualizaciones.", r.version));
-                        }
+                        && !self.update_announced
+                    {
+                        self.update_announced = true;
+                        self.toast(format!(
+                            "Hay una versión nueva: {}. Ve a Ajustes ▸ Actualizaciones.",
+                            r.version
+                        ));
+                    }
                 }
             }
         }
@@ -1577,10 +1639,11 @@ impl App {
         }
         self.ensure_camera();
         if let Some(c) = self.cam.as_mut()
-            && let Some(b) = c.poll_preview() {
-                self.preview = Some(b);
-                self.redraw = true;
-            }
+            && let Some(b) = c.poll_preview()
+        {
+            self.preview = Some(b);
+            self.redraw = true;
+        }
         self.drain_events();
         self.update_shot();
         if !self.actions.is_empty() {
@@ -1608,9 +1671,7 @@ impl App {
 
 pub fn run(app: AndroidApp) {
     android_logger::init_once(
-        android_logger::Config::default()
-            .with_max_level(log::LevelFilter::Info)
-            .with_tag("Lente"),
+        android_logger::Config::default().with_max_level(log::LevelFilter::Info).with_tag("Lente"),
     );
     std::panic::set_hook(Box::new(|info| log::error!("Error interno: {info}")));
     android::init(&app);
@@ -1622,9 +1683,10 @@ pub fn run(app: AndroidApp) {
         let timeout = state.poll_timeout();
         app.poll_events(Some(timeout), |ev| {
             if let PollEvent::Main(m) = ev
-                && state.on_main_event(m) {
-                    quit = true;
-                }
+                && state.on_main_event(m)
+            {
+                quit = true;
+            }
         });
         state.process_input();
         if !quit {

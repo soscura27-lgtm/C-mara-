@@ -89,13 +89,14 @@ impl Updater {
         }
         // Borra APKs viejos de descargas anteriores.
         if let Some(dir) = app.external_data_path()
-            && let Ok(rd) = std::fs::read_dir(dir.join("Download")) {
-                for e in rd.flatten() {
-                    if e.path().extension().map(|x| x == "apk").unwrap_or(false) {
-                        let _ = std::fs::remove_file(e.path());
-                    }
+            && let Ok(rd) = std::fs::read_dir(dir.join("Download"))
+        {
+            for e in rd.flatten() {
+                if e.path().extension().map(|x| x == "apk").unwrap_or(false) {
+                    let _ = std::fs::remove_file(e.path());
                 }
             }
+        }
         let state = self.state.clone();
         let bus = self.bus.clone();
         let app = app.clone();
@@ -103,7 +104,11 @@ impl Updater {
         let _ = std::thread::Builder::new().name("descarga".into()).spawn(move || {
             android::attach_thread();
             let file = format!("Lente-{}.apk", release.version);
-            let id = match android::download_enqueue(&release.apk_url, &format!("Lente {}", release.version), &file) {
+            let id = match android::download_enqueue(
+                &release.apk_url,
+                &format!("Lente {}", release.version),
+                &file,
+            ) {
                 Ok(id) => id,
                 Err(e) => {
                     Self::set(&state, &bus, UpdState::Error(format!("No se pudo iniciar la descarga: {e}")));
@@ -115,13 +120,21 @@ impl Updater {
                 std::thread::sleep(Duration::from_millis(400));
                 match android::download_query(id) {
                     Ok((8, _, _)) => {
-                        Self::set(&state, &bus, UpdState::Ready { release: release.clone(), download_id: id });
+                        Self::set(
+                            &state,
+                            &bus,
+                            UpdState::Ready { release: release.clone(), download_id: id },
+                        );
                         android::install_download(&app, id);
                         return;
                     }
                     Ok((16, _, _)) | Ok((0, _, _)) => {
                         android::download_remove(id);
-                        Self::set(&state, &bus, UpdState::Error("La descarga falló. Revisa tu conexión.".into()));
+                        Self::set(
+                            &state,
+                            &bus,
+                            UpdState::Error("La descarga falló. Revisa tu conexión.".into()),
+                        );
                         return;
                     }
                     Ok((_, sofar, total)) => {
@@ -129,7 +142,11 @@ impl Updater {
                         let p = if total > 0 { (sofar as f32 / total as f32).clamp(0.0, 1.0) } else { 0.0 };
                         if (p - last).abs() > 0.01 {
                             last = p;
-                            Self::set(&state, &bus, UpdState::Downloading { release: release.clone(), progress: p });
+                            Self::set(
+                                &state,
+                                &bus,
+                                UpdState::Downloading { release: release.clone(), progress: p },
+                            );
                         }
                     }
                     Err(e) => {

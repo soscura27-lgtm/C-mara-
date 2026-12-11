@@ -16,8 +16,8 @@ fi
 
 MIN_SDK=30
 TARGET_SDK=34
-BT="$SDK/build-tools/$(ls "$SDK/build-tools" | sort -V | tail -1)"
-PLATFORM="$(ls -d "$SDK"/platforms/android-* | sort -V | tail -1)"
+BT="$SDK/build-tools/$(ls "$SDK/build-tools" | grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -1)"
+PLATFORM="$(ls -d "$SDK"/platforms/android-* | grep -E '/android-[0-9]+$' | sort -V | tail -1)"
 JAR="$PLATFORM/android.jar"
 TOOLCHAIN="$NDK/toolchains/llvm/prebuilt/linux-x86_64"
 

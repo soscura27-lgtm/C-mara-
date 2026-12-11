@@ -188,6 +188,7 @@ fn downscale4_u16(src: &Level) -> Level {
 
 /// Diferencia absoluta media entre `a(x, y)` y `b(x + dx, y + dy)` en la zona común,
 /// dejando un borde y saltando de `step` en `step` píxeles.
+#[allow(clippy::too_many_arguments)]
 fn sad<T: Copy + Into<u32> + Sync>(
     a: &[T],
     b: &[T],
@@ -355,20 +356,7 @@ impl Accum {
         let acc_u: Vec<u32> = reference.u.par_iter().map(|&v| v as u32 * 256).collect();
         let acc_v: Vec<u32> = reference.v.par_iter().map(|&v| v as u32 * 256).collect();
         let wt_c = vec![256u16; (w / 2) * (h / 2)];
-        Accum {
-            w,
-            h,
-            ref_y: reference.y,
-            ref_l1,
-            ref_l2,
-            acc_y,
-            wt_y,
-            acc_u,
-            acc_v,
-            wt_c,
-            lut,
-            noise,
-        }
+        Accum { w, h, ref_y: reference.y, ref_l1, ref_l2, acc_y, wt_y, acc_u, acc_v, wt_c, lut, noise }
     }
 
     fn align(&self, f: &Yuv) -> (i32, i32) {
@@ -483,6 +471,7 @@ impl Accum {
         FrameStat { dx, dy, sharpness: 0.0, used_fraction: used as f32 / (w * h) as f32 }
     }
 
+    #[allow(clippy::needless_range_loop)]
     fn finish(self, recipe: Recipe) -> Rgba {
         let (w, h) = (self.w, self.h);
         let (cw, ch) = (w / 2, h / 2);
@@ -552,6 +541,7 @@ impl Accum {
 }
 
 /// Desenfoque de caja separable (radio `r`), con los bordes repetidos.
+#[allow(clippy::needless_range_loop)]
 fn box_blur(src: &[u16], w: usize, h: usize, r: usize) -> Vec<u16> {
     let n = (2 * r + 1) as u32;
     let mut tmp = vec![0u16; w * h];
@@ -592,13 +582,7 @@ pub struct Stacker {
 impl Stacker {
     /// `candidates`: cuántas de las primeras tomas se comparan para elegir la referencia.
     pub fn new(recipe: Recipe, candidates: usize) -> Stacker {
-        Stacker {
-            recipe,
-            candidates: candidates.max(1),
-            pending: Vec::new(),
-            accum: None,
-            stats: Vec::new(),
-        }
+        Stacker { recipe, candidates: candidates.max(1), pending: Vec::new(), accum: None, stats: Vec::new() }
     }
 
     pub fn frames(&self) -> usize {
@@ -617,9 +601,10 @@ impl Stacker {
             return;
         }
         if let Some((first, _)) = self.pending.first()
-            && (first.w != f.w || first.h != f.h) {
-                return;
-            }
+            && (first.w != f.w || first.h != f.h)
+        {
+            return;
+        }
         let s = sharpness(&f.y, f.w, f.h);
         self.pending.push((f, s));
         if self.pending.len() >= self.candidates {
@@ -806,7 +791,9 @@ mod tests {
         for yy in 310..350 {
             for xx in 110..210 {
                 let o = (yy * w + xx) * 4;
-                let ly = 0.299 * out.data[o] as f32 + 0.587 * out.data[o + 1] as f32 + 0.114 * out.data[o + 2] as f32;
+                let ly = 0.299 * out.data[o] as f32
+                    + 0.587 * out.data[o + 1] as f32
+                    + 0.114 * out.data[o + 2] as f32;
                 diff += (ly - keep[yy * w + xx] as f32).abs();
                 n += 1.0;
             }

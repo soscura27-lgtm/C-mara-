@@ -240,15 +240,21 @@ impl CamInfo {
     }
 
     pub fn sizes(&self, fmt: i32) -> Vec<(i32, i32)> {
-        let mut v: Vec<(i32, i32)> =
-            self.streams.iter().filter(|s| s.0 == fmt).map(|s| (s.1, s.2)).collect();
+        let mut v: Vec<(i32, i32)> = self.streams.iter().filter(|s| s.0 == fmt).map(|s| (s.1, s.2)).collect();
         v.sort_by_key(|s| std::cmp::Reverse(s.0 as i64 * s.1 as i64));
         v.dedup();
         v
     }
 
     /// El tamaño más grande con la proporción pedida dentro de los límites.
-    pub fn pick_size(&self, fmt: i32, aspect: f32, max_w: i32, max_h: i32, max_area: i64) -> Option<(i32, i32)> {
+    pub fn pick_size(
+        &self,
+        fmt: i32,
+        aspect: f32,
+        max_w: i32,
+        max_h: i32,
+        max_area: i64,
+    ) -> Option<(i32, i32)> {
         let sizes = self.sizes(fmt);
         let fits = |s: &&(i32, i32)| s.0 <= max_w && s.1 <= max_h && (s.0 as i64 * s.1 as i64) <= max_area;
         sizes
@@ -276,11 +282,7 @@ impl CamInfo {
     /// Rango de cuadros por segundo para video: fijo (fluido) o con mínimo bajo (de noche).
     pub fn fps_range(&self, fps: i32, low_light: bool) -> Option<(i32, i32)> {
         if low_light {
-            self.fps_ranges
-                .iter()
-                .filter(|r| r.1 == fps)
-                .min_by_key(|r| r.0)
-                .copied()
+            self.fps_ranges.iter().filter(|r| r.1 == fps).min_by_key(|r| r.0).copied()
         } else {
             self.fps_ranges
                 .iter()
@@ -508,13 +510,7 @@ struct Output {
 }
 
 impl Output {
-    fn reader(
-        w: i32,
-        h: i32,
-        fmt: i32,
-        usage: Option<u64>,
-        max_images: i32,
-    ) -> Result<Output, String> {
+    fn reader(w: i32, h: i32, fmt: i32, usage: Option<u64>, max_images: i32) -> Result<Output, String> {
         let mut reader: *mut ffi::AImageReader = null_mut();
         let st = unsafe {
             match usage {
@@ -559,8 +555,10 @@ impl Output {
 
     fn make_targets(&mut self) -> Result<(), String> {
         unsafe {
-            if ffi::ACaptureSessionOutput_create(self.window, &mut self.sess_out) != ffi::camera_status_t::ACAMERA_OK
-                || ffi::ACameraOutputTarget_create(self.window, &mut self.target) != ffi::camera_status_t::ACAMERA_OK
+            if ffi::ACaptureSessionOutput_create(self.window, &mut self.sess_out)
+                != ffi::camera_status_t::ACAMERA_OK
+                || ffi::ACameraOutputTarget_create(self.window, &mut self.target)
+                    != ffi::camera_status_t::ACAMERA_OK
             {
                 return Err("No se pudo preparar la salida de la cámara".into());
             }
@@ -572,9 +570,10 @@ impl Output {
     unsafe fn free(&mut self) {
         unsafe {
             if let Some(h) = &self.yuv_handle
-                && let Ok(mut p) = h.ptr.lock() {
-                    *p = 0;
-                }
+                && let Ok(mut p) = h.ptr.lock()
+            {
+                *p = 0;
+            }
             if !self.target.is_null() {
                 ffi::ACameraOutputTarget_free(self.target);
                 self.target = null_mut();
@@ -784,7 +783,8 @@ impl CameraCtl {
 
     fn enumerate(&mut self) {
         let mut list: *mut ffi::ACameraIdList = null_mut();
-        if unsafe { ffi::ACameraManager_getCameraIdList(self.mgr, &mut list) } != ffi::camera_status_t::ACAMERA_OK
+        if unsafe { ffi::ACameraManager_getCameraIdList(self.mgr, &mut list) }
+            != ffi::camera_status_t::ACAMERA_OK
             || list.is_null()
         {
             return;
@@ -810,7 +810,13 @@ impl CameraCtl {
             if info.caps.contains(&0) && !info.sizes(FMT_PRIVATE).is_empty() {
                 log::info!(
                     "Cámara {:?}: lado {} giro {} nivel {} manual {} zoom {:?} enfoque mín {}",
-                    info.id, info.facing, info.orientation, info.hw_level, info.manual_sensor(), info.zoom, info.min_focus
+                    info.id,
+                    info.facing,
+                    info.orientation,
+                    info.hw_level,
+                    info.manual_sensor(),
+                    info.zoom,
+                    info.min_focus
                 );
                 self.cams.push(info);
             }
@@ -820,10 +826,7 @@ impl CameraCtl {
     /// Índice de la cámara principal trasera o delantera.
     pub fn default_index(&self, front: bool) -> Option<usize> {
         let want = if front { val::LENS_FACING_FRONT } else { val::LENS_FACING_BACK };
-        self.cams
-            .iter()
-            .position(|c| c.facing == want)
-            .or(if self.cams.is_empty() { None } else { Some(0) })
+        self.cams.iter().position(|c| c.facing == want).or(if self.cams.is_empty() { None } else { Some(0) })
     }
 
     /// Cámaras traseras distintas a la principal, con su factor de zoom equivalente (p. ej. 0.6).
@@ -913,13 +916,16 @@ impl CameraCtl {
         if self.device.is_null() {
             return Err("La cámara no está abierta".into());
         }
-        // La sesión anterior se cierra; sus lectores se liberan cuando el sistema lo confirme.
-        if let Some(mut old) = self.bundle.take() {
-            for img in old.held.drain(..) {
-                unsafe { ffi::AImage_delete(img) };
+        // La sesión anterior deja de mandar cuadros; se reemplaza más abajo.
+        if let Some(old) = self.bundle.as_mut() {
+            unsafe {
+                if !old.session.is_null() {
+                    ffi::ACameraCaptureSession_stopRepeating(old.session);
+                }
+                for img in old.held.drain(..) {
+                    ffi::AImage_delete(img);
+                }
             }
-            unsafe { old.close_session() };
-            self.graveyard.push(old);
         }
         self.generation += 1;
         let mut outputs = Vec::new();
@@ -979,7 +985,8 @@ impl CameraCtl {
 
         let mut container: *mut ffi::ACaptureSessionOutputContainer = null_mut();
         unsafe {
-            if ffi::ACaptureSessionOutputContainer_create(&mut container) != ffi::camera_status_t::ACAMERA_OK {
+            if ffi::ACaptureSessionOutputContainer_create(&mut container) != ffi::camera_status_t::ACAMERA_OK
+            {
                 for o in outputs.iter_mut() {
                     o.free();
                 }
@@ -996,8 +1003,17 @@ impl CameraCtl {
             onReady: Some(on_session_noop),
             onActive: Some(on_session_noop),
         });
+        // Crear la sesión nueva reemplaza a la anterior sin desconfigurar la cámara de por medio.
         let mut session: *mut ffi::ACameraCaptureSession = null_mut();
-        let st = unsafe { ffi::ACameraDevice_createCaptureSession(self.device, container, &*state_cb, &mut session) };
+        let st = unsafe {
+            ffi::ACameraDevice_createCaptureSession(self.device, container, &*state_cb, &mut session)
+        };
+        // La anterior ya no sirve: soltar nuestra referencia. Sus lectores se liberan cuando el
+        // sistema confirme el cierre (callback onClosed).
+        if let Some(mut old) = self.bundle.take() {
+            unsafe { old.close_session() };
+            self.graveyard.push(old);
+        }
 
         let mut bundle = Bundle {
             session,
@@ -1096,7 +1112,9 @@ impl CameraCtl {
 
     fn apply(&self, req: *mut ffi::ACaptureRequest, info: &CamInfo, c: &Controls, purpose: Purpose) {
         let set_u8 = |t: u32, v: u8| unsafe { ffi::ACaptureRequest_setEntry_u8(req, t, 1, &v) };
-        let set_i32s = |t: u32, v: &[i32]| unsafe { ffi::ACaptureRequest_setEntry_i32(req, t, v.len() as u32, v.as_ptr()) };
+        let set_i32s = |t: u32, v: &[i32]| unsafe {
+            ffi::ACaptureRequest_setEntry_i32(req, t, v.len() as u32, v.as_ptr())
+        };
         let set_i64 = |t: u32, v: i64| unsafe { ffi::ACaptureRequest_setEntry_i64(req, t, 1, &v) };
         let set_f32 = |t: u32, v: f32| unsafe { ffi::ACaptureRequest_setEntry_float(req, t, 1, &v) };
 
@@ -1138,9 +1156,11 @@ impl CameraCtl {
                 }
             }
             if let Some(r) = region
-                && info.max_regions.2 > 0 && !matches!(c.af, Af::Manual(_)) {
-                    set_i32s(tag!(ACAMERA_CONTROL_AF_REGIONS), &r);
-                }
+                && info.max_regions.2 > 0
+                && !matches!(c.af, Af::Manual(_))
+            {
+                set_i32s(tag!(ACAMERA_CONTROL_AF_REGIONS), &r);
+            }
             set_u8(tag!(ACAMERA_CONTROL_AF_TRIGGER), c.af_trigger);
         }
 
@@ -1159,7 +1179,11 @@ impl CameraCtl {
             set_i64(tag!(ACAMERA_SENSOR_FRAME_DURATION), frame.min(info.max_frame_ns.max(t)));
             set_u8(
                 tag!(ACAMERA_FLASH_MODE),
-                if c.flash == Flash::Torch && info.flash { val::FLASH_MODE_TORCH } else { val::FLASH_MODE_OFF },
+                if c.flash == Flash::Torch && info.flash {
+                    val::FLASH_MODE_TORCH
+                } else {
+                    val::FLASH_MODE_OFF
+                },
             );
         } else {
             let ae_mode = match c.flash {
@@ -1174,7 +1198,11 @@ impl CameraCtl {
             set_u8(tag!(ACAMERA_CONTROL_AE_MODE), ae_mode);
             set_u8(
                 tag!(ACAMERA_FLASH_MODE),
-                if c.flash == Flash::Torch && info.flash { val::FLASH_MODE_TORCH } else { val::FLASH_MODE_OFF },
+                if c.flash == Flash::Torch && info.flash {
+                    val::FLASH_MODE_TORCH
+                } else {
+                    val::FLASH_MODE_OFF
+                },
             );
             set_i32s(
                 tag!(ACAMERA_CONTROL_AE_EXPOSURE_COMPENSATION),
@@ -1182,9 +1210,10 @@ impl CameraCtl {
             );
             set_u8(tag!(ACAMERA_CONTROL_AE_LOCK), c.ae_lock as u8);
             if let Some(r) = region
-                && info.max_regions.0 > 0 {
-                    set_i32s(tag!(ACAMERA_CONTROL_AE_REGIONS), &r);
-                }
+                && info.max_regions.0 > 0
+            {
+                set_i32s(tag!(ACAMERA_CONTROL_AE_REGIONS), &r);
+            }
             if let Some((lo, hi)) = c.fps {
                 set_i32s(tag!(ACAMERA_CONTROL_AE_TARGET_FPS_RANGE), &[lo, hi]);
             }
@@ -1253,7 +1282,13 @@ impl CameraCtl {
         let session = self.bundle.as_ref().map(|b| b.session).ok_or("Sin sesión")?;
         let mut req = self.build_request(c, purpose)?;
         let st = unsafe {
-            ffi::ACameraCaptureSession_setRepeatingRequest(session, &mut *self.cap_cb, 1, &mut req, null_mut())
+            ffi::ACameraCaptureSession_setRepeatingRequest(
+                session,
+                &mut *self.cap_cb,
+                1,
+                &mut req,
+                null_mut(),
+            )
         };
         unsafe { ffi::ACaptureRequest_free(req) };
         if st != ffi::camera_status_t::ACAMERA_OK {

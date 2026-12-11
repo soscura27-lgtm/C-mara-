@@ -82,7 +82,8 @@ fn copy_image(img: *mut ffi::AImage) -> Option<Yuv> {
         let mut row = [0i32; 3];
         let mut pix = [0i32; 3];
         for p in 0..3 {
-            if ffi::AImage_getPlaneData(img, p as c_int, &mut data[p], &mut len[p]) != ffi::media_status_t::AMEDIA_OK
+            if ffi::AImage_getPlaneData(img, p as c_int, &mut data[p], &mut len[p])
+                != ffi::media_status_t::AMEDIA_OK
                 || data[p].is_null()
             {
                 return None;

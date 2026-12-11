@@ -6,7 +6,10 @@ use crate::camera::{self, val};
 use crate::settings::{Capture, Flash, PhotoRes, Scene, Settings, VideoKind, VideoRes};
 use crate::update::UpdState;
 use crate::version;
-use egui::{Align2, Color32, FontId, Id, Pos2, Rect, Sense, Shape, Stroke, StrokeKind, Ui, UiBuilder, Vec2, pos2, vec2};
+use egui::{
+    Align2, Color32, FontId, Id, Pos2, Rect, Sense, Shape, Stroke, StrokeKind, Ui, UiBuilder, Vec2, pos2,
+    vec2,
+};
 use std::time::{Duration, Instant};
 
 pub const GOLD: Color32 = Color32::from_rgb(232, 180, 76);
@@ -75,7 +78,15 @@ fn text_shadow(p: &egui::Painter, pos: Pos2, anchor: Align2, text: &str, size: f
 }
 
 /// Botón redondo con ícono; regresa true al tocarlo.
-fn round_button(ui: &mut Ui, id: &str, center: Pos2, radius: f32, label: &str, active: bool, enabled: bool) -> bool {
+fn round_button(
+    ui: &mut Ui,
+    id: &str,
+    center: Pos2,
+    radius: f32,
+    label: &str,
+    active: bool,
+    enabled: bool,
+) -> bool {
     let rect = Rect::from_center_size(center, Vec2::splat(radius * 2.0 + 8.0));
     let resp = ui.interact(rect, Id::new(id), if enabled { Sense::click() } else { Sense::hover() });
     let p = ui.painter();
@@ -97,9 +108,21 @@ fn round_button(ui: &mut Ui, id: &str, center: Pos2, radius: f32, label: &str, a
 
 fn small_badge(ui: &Ui, center: Pos2, text: &str) {
     let p = ui.painter();
-    let r = p.text(center + vec2(13.0, 13.0), Align2::CENTER_CENTER, text, FontId::proportional(11.0), Color32::BLACK);
+    let r = p.text(
+        center + vec2(13.0, 13.0),
+        Align2::CENTER_CENTER,
+        text,
+        FontId::proportional(11.0),
+        Color32::BLACK,
+    );
     p.rect_filled(r.expand(3.0), 6.0, GOLD);
-    p.text(center + vec2(13.0, 13.0), Align2::CENTER_CENTER, text, FontId::proportional(11.0), Color32::BLACK);
+    p.text(
+        center + vec2(13.0, 13.0),
+        Align2::CENTER_CENTER,
+        text,
+        FontId::proportional(11.0),
+        Color32::BLACK,
+    );
 }
 
 fn arc(center: Pos2, radius: f32, from: f32, to: f32, stroke: Stroke) -> Shape {
@@ -144,13 +167,15 @@ fn camera_screen(app: &mut App, ctx: &egui::Context) {
                 app.actions.push(Action::LockAt(uv.0, uv.1));
             }
         } else if resp.clicked()
-            && let Some(p) = resp.interact_pointer_pos() {
-                let uv = ((p.x - pr.min.x) / pr.width(), (p.y - pr.min.y) / pr.height());
-                let just_locked = app.focus.map(|f| f.locked && f.at.elapsed() < Duration::from_millis(900)).unwrap_or(false);
-                if !just_locked {
-                    app.actions.push(Action::FocusAt(uv.0, uv.1));
-                }
+            && let Some(p) = resp.interact_pointer_pos()
+        {
+            let uv = ((p.x - pr.min.x) / pr.width(), (p.y - pr.min.y) / pr.height());
+            let just_locked =
+                app.focus.map(|f| f.locked && f.at.elapsed() < Duration::from_millis(900)).unwrap_or(false);
+            if !just_locked {
+                app.actions.push(Action::FocusAt(uv.0, uv.1));
             }
+        }
 
         let painter = ui.painter().clone();
 
@@ -201,33 +226,58 @@ fn camera_screen(app: &mut App, ctx: &egui::Context) {
         if let (Some(f), Some(info)) = (app.focus, info.as_ref()) {
             let c = pos2(pr.min.x + f.uv.0 * pr.width(), pr.min.y + f.uv.1 * pr.height());
             let live = app.live();
-            let focused = matches!(live.af_state, val::AF_STATE_FOCUSED_LOCKED | val::AF_STATE_PASSIVE_FOCUSED);
+            let focused =
+                matches!(live.af_state, val::AF_STATE_FOCUSED_LOCKED | val::AF_STATE_PASSIVE_FOCUSED);
             let col = if f.locked || focused { GOLD } else { Color32::WHITE };
             let t = f.at.elapsed().as_secs_f32();
             let size = 74.0 - 12.0 * (t * 6.0).min(1.0);
-            painter.rect_stroke(Rect::from_center_size(c, Vec2::splat(size)), 4.0, Stroke::new(2.0_f32, col), StrokeKind::Middle);
+            painter.rect_stroke(
+                Rect::from_center_size(c, Vec2::splat(size)),
+                4.0,
+                Stroke::new(2.0_f32, col),
+                StrokeKind::Middle,
+            );
             if f.locked {
-                text_shadow(&painter, c + vec2(0.0, -size / 2.0 - 12.0), Align2::CENTER_CENTER, "🔒 AE/AF", 13.0, GOLD);
+                text_shadow(
+                    &painter,
+                    c + vec2(0.0, -size / 2.0 - 12.0),
+                    Align2::CENTER_CENTER,
+                    "🔒 AE/AF",
+                    13.0,
+                    GOLD,
+                );
             }
             // Barra de exposición bajo el cuadro (si la exposición es automática).
-            let auto_exposure = app.settings.scene != Scene::Moon && !(app.settings.scene == Scene::Pro && app.pro.manual.is_some());
+            let auto_exposure = app.settings.scene != Scene::Moon
+                && !(app.settings.scene == Scene::Pro && app.pro.manual.is_some());
             if auto_exposure && info.ae_comp.1 > info.ae_comp.0 && f.at.elapsed() < Duration::from_secs(6) {
                 let w = 190.0;
-                let y = (c.y + size / 2.0 + 26.0).min(pr.max.y - 20.0);
+                let y = (c.y + size / 2.0 + 26.0).min(lay.overlay_bottom - 60.0);
                 let x0 = (c.x - w / 2.0).clamp(pr.min.x + 10.0, pr.max.x - w - 10.0);
                 let track = Rect::from_min_size(pos2(x0, y - 16.0), vec2(w, 32.0));
                 let r = ui.interact(track, Id::new("ev"), Sense::click_and_drag());
                 let (lo, hi) = info.ae_comp;
                 if (r.dragged() || r.clicked())
-                    && let Some(p) = r.interact_pointer_pos() {
-                        let k = ((p.x - track.min.x) / w).clamp(0.0, 1.0);
-                        app.actions.push(Action::SetEv(lo + ((hi - lo) as f32 * k).round() as i32));
-                    }
-                painter.line_segment([pos2(x0, y), pos2(x0 + w, y)], Stroke::new(2.0_f32, Color32::from_white_alpha(150)));
+                    && let Some(p) = r.interact_pointer_pos()
+                {
+                    let k = ((p.x - track.min.x) / w).clamp(0.0, 1.0);
+                    app.actions.push(Action::SetEv(lo + ((hi - lo) as f32 * k).round() as i32));
+                }
+                painter.line_segment(
+                    [pos2(x0, y), pos2(x0 + w, y)],
+                    Stroke::new(2.0_f32, Color32::from_white_alpha(150)),
+                );
                 let k = (app.ev - lo) as f32 / (hi - lo) as f32;
                 let knob = pos2(x0 + k * w, y);
                 painter.circle_filled(knob, 9.0, GOLD);
-                text_shadow(&painter, knob + vec2(0.0, 20.0), Align2::CENTER_CENTER, &format!("☀ {}", fmt_ev(app.ev, info.ae_step)), 13.0, Color32::WHITE);
+                text_shadow(
+                    &painter,
+                    knob + vec2(0.0, 20.0),
+                    Align2::CENTER_CENTER,
+                    &format!("☀ {}", fmt_ev(app.ev, info.ae_step)),
+                    13.0,
+                    Color32::WHITE,
+                );
             }
         }
 
@@ -235,11 +285,28 @@ fn camera_screen(app: &mut App, ctx: &egui::Context) {
         if let Some(info) = info.as_ref() {
             let live = app.live();
             if live.iso > 0 {
-                let mut s = format!("ISO {}   {}   f/{:.2}", live.iso, fmt_exposure(live.exposure_ns), if live.aperture > 0.0 { live.aperture } else { info.aperture });
+                let mut s = format!(
+                    "ISO {}   {}   f/{:.2}",
+                    live.iso,
+                    fmt_exposure(live.exposure_ns),
+                    if live.aperture > 0.0 { live.aperture } else { info.aperture }
+                );
                 if matches!(app.settings.scene, Scene::Insects | Scene::Pro) && info.min_focus > 0.0 {
                     s.push_str(&format!("   ⌖ {}", fmt_focus(live.focus_dist)));
                 }
-                text_shadow(&painter, pos2(pr.min.x + 10.0, pr.max.y - 64.0), Align2::LEFT_BOTTOM, &s, 12.5, Color32::from_white_alpha(220));
+                let y = if app.settings.scene == Scene::Pro {
+                    lay.overlay_bottom - 160.0
+                } else {
+                    lay.overlay_bottom - 56.0
+                };
+                text_shadow(
+                    &painter,
+                    pos2(pr.min.x + 10.0, y),
+                    Align2::LEFT_BOTTOM,
+                    &s,
+                    12.5,
+                    Color32::from_white_alpha(220),
+                );
             }
         }
 
@@ -251,52 +318,99 @@ fn camera_screen(app: &mut App, ctx: &egui::Context) {
         // --- Pista de escena / sugerencia
         let hint = app.settings.scene.hint(app.settings.capture);
         if let Some(t) = app.hint_at
-            && t.elapsed() < Duration::from_secs(5) && !hint.is_empty() {
-                let r = Rect::from_min_size(pr.min + vec2(12.0, 64.0), vec2(pr.width() - 24.0, 10.0));
-                let galley = painter.layout(hint.to_string(), FontId::proportional(14.0), Color32::WHITE, r.width() - 20.0);
-                let bg = Rect::from_min_size(r.min, galley.size() + vec2(20.0, 14.0));
-                painter.rect_filled(bg, 10.0, Color32::from_black_alpha(150));
-                painter.galley(bg.min + vec2(10.0, 7.0), galley, Color32::WHITE);
-            }
+            && t.elapsed() < Duration::from_secs(5)
+            && !hint.is_empty()
+        {
+            let r = Rect::from_min_size(pr.min + vec2(12.0, 64.0), vec2(pr.width() - 24.0, 10.0));
+            let galley = painter.layout(
+                hint.to_string(),
+                FontId::proportional(14.0),
+                Color32::WHITE,
+                r.width() - 20.0,
+            );
+            let bg = Rect::from_min_size(r.min, galley.size() + vec2(20.0, 14.0));
+            painter.rect_filled(bg, 10.0, Color32::from_black_alpha(150));
+            painter.galley(bg.min + vec2(10.0, 7.0), galley, Color32::WHITE);
+        }
         if let Some((s, since)) = app.suggestion
-            && since.elapsed() > Duration::from_millis(1500) && !busy && !recording {
-                let label = format!("{}  ¿Modo {}?", s.icon(), s.label());
-                let c = pos2(pr.center().x, pr.min.y + 30.0);
-                let r = Rect::from_center_size(c, vec2(210.0, 38.0));
-                let resp = ui.interact(r, Id::new("sugerencia"), Sense::click());
-                painter.rect_filled(r, 19.0, Color32::from_black_alpha(170));
-                painter.rect_stroke(r, 19.0, Stroke::new(1.5_f32, GOLD), StrokeKind::Inside);
-                painter.text(c - vec2(14.0, 0.0), Align2::CENTER_CENTER, label, FontId::proportional(15.0), GOLD);
-                let xr = Rect::from_center_size(pos2(r.max.x - 20.0, c.y), Vec2::splat(34.0));
-                let xresp = ui.interact(xr, Id::new("sugerencia_x"), Sense::click());
-                painter.text(xr.center(), Align2::CENTER_CENTER, "✖", FontId::proportional(14.0), Color32::from_gray(200));
-                if xresp.clicked() {
-                    app.actions.push(Action::DismissSuggestion(s));
-                } else if resp.clicked() {
-                    app.actions.push(Action::AcceptSuggestion(s));
-                }
+            && since.elapsed() > Duration::from_millis(1500)
+            && !busy
+            && !recording
+        {
+            let label = format!("{}  ¿Modo {}?", s.icon(), s.label());
+            let c = pos2(pr.center().x, pr.min.y + 30.0);
+            let r = Rect::from_center_size(c, vec2(210.0, 38.0));
+            let resp = ui.interact(r, Id::new("sugerencia"), Sense::click());
+            painter.rect_filled(r, 19.0, Color32::from_black_alpha(170));
+            painter.rect_stroke(r, 19.0, Stroke::new(1.5_f32, GOLD), StrokeKind::Inside);
+            painter.text(c - vec2(14.0, 0.0), Align2::CENTER_CENTER, label, FontId::proportional(15.0), GOLD);
+            let xr = Rect::from_center_size(pos2(r.max.x - 20.0, c.y), Vec2::splat(34.0));
+            let xresp = ui.interact(xr, Id::new("sugerencia_x"), Sense::click());
+            painter.text(
+                xr.center(),
+                Align2::CENTER_CENTER,
+                "✖",
+                FontId::proportional(14.0),
+                Color32::from_gray(200),
+            );
+            if xresp.clicked() {
+                app.actions.push(Action::DismissSuggestion(s));
+            } else if resp.clicked() {
+                app.actions.push(Action::AcceptSuggestion(s));
             }
+        }
 
         // --- Estados de disparo
         match app.shot {
             Shot::Countdown { until, .. } => {
                 let left = until.saturating_duration_since(Instant::now()).as_secs_f32().ceil() as i32;
-                text_shadow(&painter, pr.center(), Align2::CENTER_CENTER, &left.max(1).to_string(), 96.0, Color32::WHITE);
+                text_shadow(
+                    &painter,
+                    pr.center(),
+                    Align2::CENTER_CENTER,
+                    &left.max(1).to_string(),
+                    96.0,
+                    Color32::WHITE,
+                );
             }
             Shot::Stacking { done, total, .. } => {
                 let c = pr.center();
                 painter.circle_filled(c, 62.0, Color32::from_black_alpha(140));
-                painter.add(arc(c, 52.0, 0.0, std::f32::consts::TAU, Stroke::new(5.0_f32, Color32::from_white_alpha(50))));
+                painter.add(arc(
+                    c,
+                    52.0,
+                    0.0,
+                    std::f32::consts::TAU,
+                    Stroke::new(5.0_f32, Color32::from_white_alpha(50)),
+                ));
                 let k = done as f32 / total.max(1) as f32;
                 let start = -std::f32::consts::FRAC_PI_2;
-                painter.add(arc(c, 52.0, start, start + std::f32::consts::TAU * k, Stroke::new(5.0_f32, GOLD)));
+                painter.add(arc(
+                    c,
+                    52.0,
+                    start,
+                    start + std::f32::consts::TAU * k,
+                    Stroke::new(5.0_f32, GOLD),
+                ));
                 let (title, sub) = if done < total {
                     (format!("{done}/{total}"), "No muevas el celular")
                 } else {
                     ("···".to_string(), "Procesando")
                 };
-                painter.text(c - vec2(0.0, 6.0), Align2::CENTER_CENTER, title, FontId::proportional(24.0), Color32::WHITE);
-                painter.text(c + vec2(0.0, 18.0), Align2::CENTER_CENTER, sub, FontId::proportional(11.0), Color32::from_gray(210));
+                painter.text(
+                    c - vec2(0.0, 6.0),
+                    Align2::CENTER_CENTER,
+                    title,
+                    FontId::proportional(24.0),
+                    Color32::WHITE,
+                );
+                painter.text(
+                    c + vec2(0.0, 18.0),
+                    Align2::CENTER_CENTER,
+                    sub,
+                    FontId::proportional(11.0),
+                    Color32::from_gray(210),
+                );
                 ctx.request_repaint();
             }
             _ => {}
@@ -331,7 +445,13 @@ fn camera_screen(app: &mut App, ctx: &egui::Context) {
             if blink {
                 painter.circle_filled(rect.min + vec2(18.0, 17.0), 6.0, REC);
             }
-            painter.text(c + vec2(8.0, 0.0), Align2::CENTER_CENTER, label, FontId::proportional(15.0), Color32::WHITE);
+            painter.text(
+                c + vec2(8.0, 0.0),
+                Align2::CENTER_CENTER,
+                label,
+                FontId::proportional(15.0),
+                Color32::WHITE,
+            );
         }
 
         // --- Barra superior
@@ -341,9 +461,10 @@ fn camera_screen(app: &mut App, ctx: &egui::Context) {
 
         // --- Panel Pro
         if app.settings.scene == Scene::Pro
-            && let Some(info) = info.as_ref() {
-                pro_panel(app, ui, info, pr);
-            }
+            && let Some(info) = info.as_ref()
+        {
+            pro_panel(app, ui, info, pr);
+        }
 
         // --- Escenas y modo
         scene_row(app, ui, recording || busy);
@@ -357,13 +478,19 @@ fn camera_screen(app: &mut App, ctx: &egui::Context) {
 
         // --- Avisos cortos
         if let Some((msg, t)) = app.toasts.last()
-            && t.elapsed() < Duration::from_millis(2800) {
-                let y = lay.scenes.min.y - 30.0;
-                let galley = painter.layout(msg.clone(), FontId::proportional(15.0), Color32::WHITE, lay.safe.width() - 60.0);
-                let r = Rect::from_center_size(pos2(lay.safe.center().x, y), galley.size() + vec2(28.0, 16.0));
-                painter.rect_filled(r, 14.0, Color32::from_rgba_premultiplied(20, 16, 16, 225));
-                painter.galley(r.min + vec2(14.0, 8.0), galley, Color32::WHITE);
-            }
+            && t.elapsed() < Duration::from_millis(2800)
+        {
+            let y = lay.overlay_bottom - 84.0;
+            let galley = painter.layout(
+                msg.clone(),
+                FontId::proportional(15.0),
+                Color32::WHITE,
+                lay.safe.width() - 60.0,
+            );
+            let r = Rect::from_center_size(pos2(lay.safe.center().x, y), galley.size() + vec2(28.0, 16.0));
+            painter.rect_filled(r, 14.0, Color32::from_rgba_premultiplied(20, 16, 16, 225));
+            painter.galley(r.min + vec2(14.0, 8.0), galley, Color32::WHITE);
+        }
     });
 }
 
@@ -384,7 +511,15 @@ fn top_bar(app: &mut App, ui: &mut Ui, video: bool) {
             VideoKind::Timelapse => "🎞",
             VideoKind::SlowMo => "🐢",
         };
-        if round_button(ui, "tipo_video", pos2(x(1.0), y), rad, kind_icon, app.settings.video_kind != VideoKind::Normal, true) {
+        if round_button(
+            ui,
+            "tipo_video",
+            pos2(x(1.0), y),
+            rad,
+            kind_icon,
+            app.settings.video_kind != VideoKind::Normal,
+            true,
+        ) {
             app.actions.push(Action::CycleVideoKind);
         }
         if app.settings.video_kind == VideoKind::Timelapse {
@@ -396,7 +531,13 @@ fn top_bar(app: &mut App, ui: &mut Ui, video: bool) {
         let rr = Rect::from_center_size(pos2(x(2.0), y), vec2(step - 6.0, 34.0));
         let resp = ui.interact(rr, Id::new("res"), Sense::click());
         ui.painter().rect_filled(rr, 17.0, Color32::from_black_alpha(115));
-        ui.painter().text(rr.center(), Align2::CENTER_CENTER, label, FontId::proportional(14.0), Color32::WHITE);
+        ui.painter().text(
+            rr.center(),
+            Align2::CENTER_CENTER,
+            label,
+            FontId::proportional(14.0),
+            Color32::WHITE,
+        );
         if resp.clicked() {
             app.actions.push(Action::CycleVideoRes);
         }
@@ -413,7 +554,8 @@ fn top_bar(app: &mut App, ui: &mut Ui, video: bool) {
             Flash::Torch => ("🔦", ""),
         };
         let has_flash = app.info().map(|i| i.flash).unwrap_or(false);
-        if round_button(ui, "flash", pos2(x(0.0), y), rad, icon, app.settings.flash != Flash::Off, has_flash) {
+        if round_button(ui, "flash", pos2(x(0.0), y), rad, icon, app.settings.flash != Flash::Off, has_flash)
+        {
             app.actions.push(Action::CycleFlash);
         }
         if has_flash && !badge.is_empty() {
@@ -449,7 +591,11 @@ fn top_bar(app: &mut App, ui: &mut Ui, video: bool) {
 fn zoom_chips(app: &mut App, ui: &mut Ui, info: &camera::CamInfo, pr: Rect) {
     let Some(main) = app.main_index() else { return };
     let current = app.cam.as_ref().and_then(|c| c.current()).unwrap_or(main);
-    let lenses = if app.is_recording() { Vec::new() } else { app.cam.as_ref().map(|c| c.lens_options(main)).unwrap_or_default() };
+    let lenses = if app.is_recording() {
+        Vec::new()
+    } else {
+        app.cam.as_ref().map(|c| c.lens_options(main)).unwrap_or_default()
+    };
     // (etiqueta, cámara, zoom dentro de esa cámara, factor equivalente)
     let mut chips: Vec<(String, Option<usize>, f32, f32)> = Vec::new();
     let cur_factor = lenses.iter().find(|l| l.0 == current).map(|l| l.1).unwrap_or(1.0);
@@ -487,7 +633,7 @@ fn zoom_chips(app: &mut App, ui: &mut Ui, info: &camera::CamInfo, pr: Rect) {
     let n = chips.len() as f32;
     let w = 44.0;
     let total = n * w + (n - 1.0) * 6.0;
-    let y = pr.max.y - 30.0;
+    let y = app.layout.overlay_bottom - 26.0;
     let mut x = pr.center().x - total / 2.0 + w / 2.0;
     let _ = info;
     for (i, (label, idx, z, _f)) in chips.iter().enumerate() {
@@ -496,9 +642,25 @@ fn zoom_chips(app: &mut App, ui: &mut Ui, info: &camera::CamInfo, pr: Rect) {
         let r = Rect::from_center_size(c, vec2(w, 34.0));
         let resp = ui.interact(r, Id::new(("zoom", i)), Sense::click());
         let p = ui.painter();
-        p.circle_filled(c, if active { 19.0 } else { 16.0 }, Color32::from_black_alpha(if active { 170 } else { 120 }));
-        let text = if active && (eff - chips[i].3).abs() > 0.05 { format!("{eff:.1}×") } else if active { format!("{label}×") } else { label.clone() };
-        p.text(c, Align2::CENTER_CENTER, text, FontId::proportional(if active { 14.0 } else { 13.0 }), if active { GOLD } else { Color32::WHITE });
+        p.circle_filled(
+            c,
+            if active { 19.0 } else { 16.0 },
+            Color32::from_black_alpha(if active { 170 } else { 120 }),
+        );
+        let text = if active && (eff - chips[i].3).abs() > 0.05 {
+            format!("{eff:.1}×")
+        } else if active {
+            format!("{label}×")
+        } else {
+            label.clone()
+        };
+        p.text(
+            c,
+            Align2::CENTER_CENTER,
+            text,
+            FontId::proportional(if active { 14.0 } else { 13.0 }),
+            if active { GOLD } else { Color32::WHITE },
+        );
         if resp.clicked() {
             let target_idx = idx.or(Some(main)).filter(|i| *i != main);
             app.actions.push(Action::Lens(target_idx, *z));
@@ -514,7 +676,8 @@ fn scene_row(app: &mut App, ui: &mut Ui, locked: bool) {
     for (i, s) in Scene::ALL.iter().enumerate() {
         let cell = Rect::from_min_size(pos2(r.min.x + cw * i as f32, r.min.y), vec2(cw, r.height()));
         let selected = app.settings.scene == *s;
-        let resp = ui.interact(cell, Id::new(("escena", i)), if locked { Sense::hover() } else { Sense::click() });
+        let resp =
+            ui.interact(cell, Id::new(("escena", i)), if locked { Sense::hover() } else { Sense::click() });
         let p = ui.painter();
         let col = if selected {
             GOLD
@@ -524,10 +687,26 @@ fn scene_row(app: &mut App, ui: &mut Ui, locked: bool) {
             Color32::from_gray(225)
         };
         if selected {
-            p.rect_filled(cell.shrink2(vec2(3.0, 2.0)), 14.0, Color32::from_rgba_premultiplied(60, 45, 20, 170));
+            p.rect_filled(
+                cell.shrink2(vec2(3.0, 2.0)),
+                14.0,
+                Color32::from_rgba_premultiplied(60, 45, 20, 170),
+            );
         }
-        p.text(cell.center() - vec2(0.0, 10.0), Align2::CENTER_CENTER, s.icon(), FontId::proportional(21.0), col);
-        p.text(cell.center() + vec2(0.0, 16.0), Align2::CENTER_CENTER, s.label(), FontId::proportional(12.0), col);
+        p.text(
+            cell.center() - vec2(0.0, 10.0),
+            Align2::CENTER_CENTER,
+            s.icon(),
+            FontId::proportional(21.0),
+            col,
+        );
+        p.text(
+            cell.center() + vec2(0.0, 16.0),
+            Align2::CENTER_CENTER,
+            s.label(),
+            FontId::proportional(12.0),
+            col,
+        );
         if resp.clicked() && !selected {
             app.actions.push(Action::SetScene(*s));
         }
@@ -540,10 +719,17 @@ fn mode_row(app: &mut App, ui: &mut Ui, locked: bool) {
     for (i, (cap, label)) in [(Capture::Photo, "FOTO"), (Capture::Video, "VIDEO")].iter().enumerate() {
         let x = c.x + if i == 0 { -55.0 } else { 55.0 };
         let cell = Rect::from_center_size(pos2(x, c.y), vec2(100.0, r.height()));
-        let resp = ui.interact(cell, Id::new(("modo", i)), if locked { Sense::hover() } else { Sense::click() });
+        let resp =
+            ui.interact(cell, Id::new(("modo", i)), if locked { Sense::hover() } else { Sense::click() });
         let selected = app.settings.capture == *cap;
         let col = if selected { GOLD } else { Color32::from_gray(if locked { 100 } else { 200 }) };
-        ui.painter().text(cell.center(), Align2::CENTER_CENTER, *label, FontId::proportional(if selected { 16.0 } else { 15.0 }), col);
+        ui.painter().text(
+            cell.center(),
+            Align2::CENTER_CENTER,
+            *label,
+            FontId::proportional(if selected { 16.0 } else { 15.0 }),
+            col,
+        );
         if selected {
             ui.painter().circle_filled(cell.center() + vec2(0.0, 14.0), 2.5, GOLD);
         }
@@ -574,12 +760,25 @@ fn bottom_controls(app: &mut App, ui: &mut Ui, video: bool, recording: bool) {
             let fill = if busy { GOLD } else { Color32::WHITE };
             p.circle_filled(c, if pressed { 27.0 } else { 31.0 }, fill);
             if app.settings.scene.uses_stacking() {
-                p.text(c, Align2::CENTER_CENTER, app.settings.scene.icon(), FontId::proportional(22.0), Color32::from_gray(60));
+                p.text(
+                    c,
+                    Align2::CENTER_CENTER,
+                    app.settings.scene.icon(),
+                    FontId::proportional(22.0),
+                    Color32::from_gray(60),
+                );
             }
             if let Shot::Capturing { remaining, .. } = app.shot
-                && remaining > 1 {
-                    p.text(c, Align2::CENTER_CENTER, remaining.to_string(), FontId::proportional(22.0), Color32::BLACK);
-                }
+                && remaining > 1
+            {
+                p.text(
+                    c,
+                    Align2::CENTER_CENTER,
+                    remaining.to_string(),
+                    FontId::proportional(22.0),
+                    Color32::BLACK,
+                );
+            }
         }
     }
     if resp.clicked() {
@@ -590,7 +789,8 @@ fn bottom_controls(app: &mut App, ui: &mut Ui, video: bool, recording: bool) {
     let left = c - vec2(118.0, 0.0);
     if recording {
         let paused = app.rec.as_ref().map(|r| r.is_paused()).unwrap_or(false);
-        if round_button(ui, "pausa", left, 26.0, if paused { "▶" } else { "⏸" }, paused, !app.rec_finishing) {
+        if round_button(ui, "pausa", left, 26.0, if paused { "▶" } else { "⏸" }, paused, !app.rec_finishing)
+        {
             app.actions.push(Action::TogglePause);
         }
     } else {
@@ -600,10 +800,7 @@ fn bottom_controls(app: &mut App, ui: &mut Ui, video: bool, recording: bool) {
         if let Some(t) = &app.thumb {
             let size = t.size_vec2();
             let side = size.x.min(size.y);
-            let uv = Rect::from_center_size(
-                pos2(0.5, 0.5),
-                vec2(side / size.x, side / size.y),
-            );
+            let uv = Rect::from_center_size(pos2(0.5, 0.5), vec2(side / size.x, side / size.y));
             p.image(t.id(), r, uv, Color32::WHITE);
             p.rect_stroke(r, 12.0, Stroke::new(2.0_f32, Color32::WHITE), StrokeKind::Inside);
         } else {
@@ -617,14 +814,21 @@ fn bottom_controls(app: &mut App, ui: &mut Ui, video: bool, recording: bool) {
 
     // Derecha: cambiar cámara
     let right = c + vec2(118.0, 0.0);
-    let can_switch = !recording && !app.busy_capturing() && app.cam.as_ref().map(|c| c.cams.iter().any(|i| i.is_front()) && c.cams.iter().any(|i| !i.is_front())).unwrap_or(false);
+    let can_switch = !recording
+        && !app.busy_capturing()
+        && app
+            .cam
+            .as_ref()
+            .map(|c| c.cams.iter().any(|i| i.is_front()) && c.cams.iter().any(|i| !i.is_front()))
+            .unwrap_or(false);
     if round_button(ui, "girar", right, 26.0, "🔄", false, can_switch) {
         app.actions.push(Action::SwitchCamera);
     }
 }
 
 fn pro_panel(app: &mut App, ui: &mut Ui, info: &camera::CamInfo, pr: Rect) {
-    let rect = Rect::from_min_max(pos2(pr.min.x + 8.0, pr.max.y - 168.0), pos2(pr.max.x - 8.0, pr.max.y - 70.0));
+    let bottom = app.layout.overlay_bottom - 50.0;
+    let rect = Rect::from_min_max(pos2(pr.min.x + 8.0, bottom - 98.0), pos2(pr.max.x - 8.0, bottom));
     ui.painter().rect_filled(rect, 14.0, Color32::from_black_alpha(160));
     let live = app.live();
     let manual_ok = info.manual_sensor();
@@ -646,7 +850,15 @@ fn pro_panel(app: &mut App, ui: &mut Ui, info: &camera::CamInfo, pr: Rect) {
                     ProParam::Awb => true,
                 };
                 let sel = app.pro.param == p;
-                let r = ui.add_enabled(enabled, egui::Button::new(egui::RichText::new(label).size(14.0).color(if sel { GOLD } else { Color32::WHITE })).min_size(vec2(10.0, 30.0)));
+                let r = ui.add_enabled(
+                    enabled,
+                    egui::Button::new(egui::RichText::new(label).size(14.0).color(if sel {
+                        GOLD
+                    } else {
+                        Color32::WHITE
+                    }))
+                    .min_size(vec2(10.0, 30.0)),
+                );
                 if r.clicked() {
                     app.actions.push(Action::ProParam(p));
                 }
@@ -656,9 +868,16 @@ fn pro_panel(app: &mut App, ui: &mut Ui, info: &camera::CamInfo, pr: Rect) {
             ui.spacing_mut().slider_width = (rect.width() - 110.0).max(120.0);
             match app.pro.param {
                 ProParam::Iso if manual_ok => {
-                    let (t, iso) = app.pro.manual.unwrap_or((live.exposure_ns.max(info.exposure.0), live.iso.max(info.iso.0)));
+                    let (t, iso) = app
+                        .pro
+                        .manual
+                        .unwrap_or((live.exposure_ns.max(info.exposure.0), live.iso.max(info.iso.0)));
                     let mut v = iso as f64;
-                    let r = ui.add(egui::Slider::new(&mut v, info.iso.0 as f64..=info.iso.1 as f64).logarithmic(true).show_value(false));
+                    let r = ui.add(
+                        egui::Slider::new(&mut v, info.iso.0 as f64..=info.iso.1 as f64)
+                            .logarithmic(true)
+                            .show_value(false),
+                    );
                     if r.changed() {
                         app.actions.push(Action::ProManual(Some((t, v.round() as i32))));
                     }
@@ -668,10 +887,17 @@ fn pro_panel(app: &mut App, ui: &mut Ui, info: &camera::CamInfo, pr: Rect) {
                     }
                 }
                 ProParam::Shutter if manual_ok => {
-                    let (t, iso) = app.pro.manual.unwrap_or((live.exposure_ns.max(info.exposure.0), live.iso.max(info.iso.0)));
+                    let (t, iso) = app
+                        .pro
+                        .manual
+                        .unwrap_or((live.exposure_ns.max(info.exposure.0), live.iso.max(info.iso.0)));
                     let max_t = info.exposure.1.min(1_000_000_000);
                     let mut v = t as f64;
-                    let r = ui.add(egui::Slider::new(&mut v, info.exposure.0 as f64..=max_t as f64).logarithmic(true).show_value(false));
+                    let r = ui.add(
+                        egui::Slider::new(&mut v, info.exposure.0 as f64..=max_t as f64)
+                            .logarithmic(true)
+                            .show_value(false),
+                    );
                     if r.changed() {
                         app.actions.push(Action::ProManual(Some((v as i64, iso))));
                     }
@@ -725,7 +951,11 @@ fn pro_panel(app: &mut App, ui: &mut Ui, info: &camera::CamInfo, pr: Rect) {
             }
         });
         if !manual_ok {
-            ui.label(egui::RichText::new("Esta cámara no permite ISO ni velocidad manual.").size(12.0).color(Color32::from_gray(180)));
+            ui.label(
+                egui::RichText::new("Esta cámara no permite ISO ni velocidad manual.")
+                    .size(12.0)
+                    .color(Color32::from_gray(180)),
+            );
         }
     });
 }
@@ -735,7 +965,10 @@ fn status_overlay(app: &mut App, ui: &mut Ui) {
     let msg: Option<(String, Option<(&str, Action)>)> = match app.perm {
         Perm::Granted => app.cam_status.clone().map(|m| (m, None)),
         Perm::Unknown => None,
-        Perm::Asking => Some(("Lente necesita permiso para usar la cámara.".into(), Some(("Dar permiso", Action::RequestPermission)))),
+        Perm::Asking => Some((
+            "Lente necesita permiso para usar la cámara.".into(),
+            Some(("Dar permiso", Action::RequestPermission)),
+        )),
         Perm::Denied { permanent } => Some((
             if permanent {
                 "Negaste el permiso de cámara. Actívalo en Ajustes ▸ Permisos ▸ Cámara.".into()
@@ -753,13 +986,20 @@ fn status_overlay(app: &mut App, ui: &mut Ui) {
                 ui.label(egui::RichText::new("📷").size(30.0));
                 ui.label(egui::RichText::new(text).size(16.0));
                 if let Some((label, action)) = button
-                    && ui.button(egui::RichText::new(label).color(GOLD)).clicked() {
-                        app.actions.push(action);
-                    }
+                    && ui.button(egui::RichText::new(label).color(GOLD)).clicked()
+                {
+                    app.actions.push(action);
+                }
             });
         });
     } else if app.preview_missing() {
-        ui.painter().text(pr.center(), Align2::CENTER_CENTER, "Abriendo cámara…", FontId::proportional(15.0), Color32::from_gray(170));
+        ui.painter().text(
+            pr.center(),
+            Align2::CENTER_CENTER,
+            "Abriendo cámara…",
+            FontId::proportional(15.0),
+            Color32::from_gray(170),
+        );
     }
 }
 
@@ -811,7 +1051,10 @@ fn settings_screen(app: &mut App, ctx: &egui::Context) {
             ui.horizontal_wrapped(|ui| {
                 ui.label("Resolución");
                 for r in [VideoRes::Hd720, VideoRes::Fhd1080, VideoRes::Uhd2160] {
-                    let ok = info.as_ref().map(|i| i.sizes(camera::FMT_PRIVATE).contains(&r.size())).unwrap_or(true);
+                    let ok = info
+                        .as_ref()
+                        .map(|i| i.sizes(camera::FMT_PRIVATE).contains(&r.size()))
+                        .unwrap_or(true);
                     ui.add_enabled_ui(ok || r == VideoRes::Fhd1080, |ui| {
                         ui.selectable_value(&mut s.video_res, r, r.label());
                     });
@@ -857,7 +1100,10 @@ fn settings_screen(app: &mut App, ctx: &egui::Context) {
             ui.checkbox(&mut s.suggestions, "Sugerir escena (luna, atardecer, noche, insectos)");
 
             section(ui, "ACERCA DE");
-            ui.label(format!("Lente {} · Rust nativo (Camera2 NDK, OpenGL ES, MediaCodec, AAudio)", version::CURRENT));
+            ui.label(format!(
+                "Lente {} · Rust nativo (Camera2 NDK, OpenGL ES, MediaCodec, AAudio)",
+                version::CURRENT
+            ));
             ui.label("Fotos y videos en: DCIM/Lente");
             if let Some(i) = &info {
                 let nivel = match i.hw_level {
@@ -920,14 +1166,24 @@ fn updates_section(app: &mut App, ui: &mut Ui) {
             });
         }
         UpdState::UpToDate => {
-            ui.label(egui::RichText::new("✔ Tienes la versión más reciente.").color(Color32::from_rgb(140, 200, 120)));
+            ui.label(
+                egui::RichText::new("✔ Tienes la versión más reciente.")
+                    .color(Color32::from_rgb(140, 200, 120)),
+            );
         }
         UpdState::Available(r) => {
-            ui.label(egui::RichText::new(format!("★ Nueva versión {} ({})", r.version, r.published)).color(GOLD).strong());
+            ui.label(
+                egui::RichText::new(format!("★ Nueva versión {} ({})", r.version, r.published))
+                    .color(GOLD)
+                    .strong(),
+            );
             if r.apk_size > 0 {
                 ui.label(format!("Tamaño: {:.1} MB", r.apk_size as f64 / 1_048_576.0));
             }
-            if ui.button(egui::RichText::new(format!("📥 Descargar e instalar {}", r.version)).color(GOLD)).clicked() {
+            if ui
+                .button(egui::RichText::new(format!("📥 Descargar e instalar {}", r.version)).color(GOLD))
+                .clicked()
+            {
                 app.actions.push(Action::DownloadUpdate);
             }
             notes(ui, &r.notes);
@@ -962,14 +1218,13 @@ fn notes(ui: &mut Ui, text: &str) {
     if text.is_empty() {
         return;
     }
-    egui::Frame::new()
-        .fill(Color32::from_rgb(30, 25, 25))
-        .corner_radius(10.0)
-        .inner_margin(10.0)
-        .show(ui, |ui| {
+    egui::Frame::new().fill(Color32::from_rgb(30, 25, 25)).corner_radius(10.0).inner_margin(10.0).show(
+        ui,
+        |ui| {
             ui.label(egui::RichText::new("Novedades").strong());
             for line in text.lines().take(30) {
                 ui.label(line.trim_start_matches(['#', ' ']));
             }
-        });
+        },
+    );
 }

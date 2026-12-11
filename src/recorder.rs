@@ -141,9 +141,8 @@ fn video_encoder(cfg: &RecordCfg) -> Result<(*mut ffi::AMediaCodec, bool), Strin
         if cfg.kind == VideoKind::Timelapse {
             fmt_set_f32(f, c"max-fps-to-encoder", 30.0 / cfg.timelapse_factor.max(1) as f32);
         }
-        let st = unsafe {
-            ffi::AMediaCodec_configure(codec, f, std::ptr::null_mut(), std::ptr::null_mut(), 1)
-        };
+        let st =
+            unsafe { ffi::AMediaCodec_configure(codec, f, std::ptr::null_mut(), std::ptr::null_mut(), 1) };
         unsafe { ffi::AMediaFormat_delete(f) };
         if st == ffi::media_status_t::AMEDIA_OK {
             return Ok((codec, hevc));
@@ -201,7 +200,9 @@ fn open_audio() -> Option<Audio> {
             fmt_set_i32(f, c"max-input-size", 16 * 1024);
             let st = ffi::AMediaCodec_configure(codec, f, std::ptr::null_mut(), std::ptr::null_mut(), 1);
             ffi::AMediaFormat_delete(f);
-            if st != ffi::media_status_t::AMEDIA_OK || ffi::AMediaCodec_start(codec) != ffi::media_status_t::AMEDIA_OK {
+            if st != ffi::media_status_t::AMEDIA_OK
+                || ffi::AMediaCodec_start(codec) != ffi::media_status_t::AMEDIA_OK
+            {
                 ffi::AMediaCodec_delete(codec);
                 ffi::AAudioStream_close(s);
                 continue;
@@ -243,13 +244,16 @@ impl Recorder {
             return Err("No se pudo iniciar el codificador de video.".into());
         }
 
-        let want_audio = cfg.audio && cfg.kind == VideoKind::Normal && android::has_permission(android::RECORD_AUDIO);
+        let want_audio =
+            cfg.audio && cfg.kind == VideoKind::Normal && android::has_permission(android::RECORD_AUDIO);
         let audio = if want_audio { open_audio() } else { None };
         if want_audio && audio.is_none() {
             bus.send(AppEvent::Info("Grabando sin sonido: el micrófono no respondió.".into()));
         }
 
-        let muxer = unsafe { ffi::AMediaMuxer_new(fd.as_raw_fd(), ffi::OutputFormat::AMEDIAMUXER_OUTPUT_FORMAT_MPEG_4) };
+        let muxer = unsafe {
+            ffi::AMediaMuxer_new(fd.as_raw_fd(), ffi::OutputFormat::AMEDIAMUXER_OUTPUT_FORMAT_MPEG_4)
+        };
         if muxer.is_null() {
             unsafe {
                 ffi::AMediaCodec_stop(vcodec);
@@ -333,9 +337,10 @@ impl Recorder {
         let Some(at) = self.paused_at.take() else { return };
         let now = clock_ns(self.cfg.clock_boottime);
         if let Ok(mut p) = self.ctl.pauses.lock()
-            && let Some(last) = p.last_mut() {
-                last.1 = now;
-            }
+            && let Some(last) = p.last_mut()
+        {
+            last.1 = now;
+        }
         self.ctl.paused.store(false, Ordering::Release);
         self.paused_total += at.elapsed();
     }
@@ -390,6 +395,7 @@ impl Run {
         })
     }
 
+    #[allow(clippy::while_let_loop)]
     fn run(self) {
         android::attach_thread();
         let vc = self.vcodec.0;
@@ -421,7 +427,11 @@ impl Run {
         let clock = if self.cfg.clock_boottime { libc::CLOCK_BOOTTIME } else { libc::CLOCK_MONOTONIC };
         let mut read_buf = vec![0i16; 1024 * ch];
 
-        let write = |mx: *mut ffi::AMediaMuxer, track: usize, data: *const u8, info: &ffi::AMediaCodecBufferInfo, ctl: &RecCtl| {
+        let write = |mx: *mut ffi::AMediaMuxer,
+                     track: usize,
+                     data: *const u8,
+                     info: &ffi::AMediaCodecBufferInfo,
+                     ctl: &RecCtl| {
             let st = unsafe { ffi::AMediaMuxer_writeSampleData(mx, track, data, info) };
             if st == ffi::media_status_t::AMEDIA_OK {
                 ctl.bytes.fetch_add(info.size.max(0) as u64, Ordering::Relaxed);
@@ -477,7 +487,8 @@ impl Run {
                             }
                         } else {
                             let off = i2.offset.max(0) as usize;
-                            let data = unsafe { std::slice::from_raw_parts(base.add(off), i2.size as usize) }.to_vec();
+                            let data = unsafe { std::slice::from_raw_parts(base.add(off), i2.size as usize) }
+                                .to_vec();
                             i2.offset = 0;
                             pending.push(Pending { audio: false, data, info: i2 });
                         }
@@ -508,8 +519,9 @@ impl Run {
                         idle = false;
                         let mut pos = 0i64;
                         let mut time = 0i64;
-                        let ts = if unsafe { ffi::AAudioStream_getTimestamp(stream.0, clock, &mut pos, &mut time) }
-                            == ffi::AAUDIO_OK
+                        let ts = if unsafe {
+                            ffi::AAudioStream_getTimestamp(stream.0, clock, &mut pos, &mut time)
+                        } == ffi::AAUDIO_OK
                         {
                             time + (frames_read - pos) * 1_000_000_000 / rate
                         } else {
@@ -553,7 +565,8 @@ impl Run {
                         let frames_fit = (cap / (2 * ch)).min(samples.len() / ch);
                         // Recorta lo que quedó antes del inicio.
                         if *ts < start {
-                            let skip = (((start - *ts) * rate / 1_000_000_000) as usize).min(samples.len() / ch);
+                            let skip =
+                                (((start - *ts) * rate / 1_000_000_000) as usize).min(samples.len() / ch);
                             samples.drain(..skip * ch);
                             *ts += skip as i64 * 1_000_000_000 / rate;
                         }
@@ -569,7 +582,9 @@ impl Run {
                         }
                         let (off, _) = self.ctl.pause_offset(*ts);
                         let pts_us = ((*ts - start - off).max(0) / 1000) as u64;
-                        unsafe { ffi::AMediaCodec_queueInputBuffer(codec.0, idx as usize, 0, bytes, pts_us, 0) };
+                        unsafe {
+                            ffi::AMediaCodec_queueInputBuffer(codec.0, idx as usize, 0, bytes, pts_us, 0)
+                        };
                         samples.drain(..frames_fit * ch);
                         *ts += frames_fit as i64 * 1_000_000_000 / rate;
                         if samples.is_empty() {
@@ -581,7 +596,9 @@ impl Run {
                 if !a_eos_sent && (v_eos || (!audio_alive && stop_at.is_some())) && pcm.is_empty() {
                     let idx = unsafe { ffi::AMediaCodec_dequeueInputBuffer(codec.0, 5_000) };
                     if idx >= 0 {
-                        unsafe { ffi::AMediaCodec_queueInputBuffer(codec.0, idx as usize, 0, 0, 0, FLAG_EOS) };
+                        unsafe {
+                            ffi::AMediaCodec_queueInputBuffer(codec.0, idx as usize, 0, 0, 0, FLAG_EOS)
+                        };
                         a_eos_sent = true;
                     }
                 }
@@ -621,7 +638,8 @@ impl Run {
                             }
                         } else {
                             let off = i2.offset.max(0) as usize;
-                            let data = unsafe { std::slice::from_raw_parts(base.add(off), i2.size as usize) }.to_vec();
+                            let data = unsafe { std::slice::from_raw_parts(base.add(off), i2.size as usize) }
+                                .to_vec();
                             i2.offset = 0;
                             pending.push(Pending { audio: true, data, info: i2 });
                         }
@@ -636,32 +654,36 @@ impl Run {
             // ---- Arrancar el MP4 cuando se conocen los formatos
             if !muxing {
                 let audio_ready = self.audio.is_none() || a_fmt.is_some();
-                let audio_timeout = v_fmt_at.map(|t| t.elapsed() > Duration::from_millis(2500)).unwrap_or(false);
+                let audio_timeout =
+                    v_fmt_at.map(|t| t.elapsed() > Duration::from_millis(2500)).unwrap_or(false);
                 if let Some(vf) = v_fmt
-                    && (audio_ready || audio_timeout || v_eos) {
-                        let t = unsafe { ffi::AMediaMuxer_addTrack(mx, vf) };
+                    && (audio_ready || audio_timeout || v_eos)
+                {
+                    let t = unsafe { ffi::AMediaMuxer_addTrack(mx, vf) };
+                    if t >= 0 {
+                        v_track = Some(t as usize);
+                    }
+                    if let Some(af) = a_fmt {
+                        let t = unsafe { ffi::AMediaMuxer_addTrack(mx, af) };
                         if t >= 0 {
-                            v_track = Some(t as usize);
-                        }
-                        if let Some(af) = a_fmt {
-                            let t = unsafe { ffi::AMediaMuxer_addTrack(mx, af) };
-                            if t >= 0 {
-                                a_track = Some(t as usize);
-                            }
-                        }
-                        if v_track.is_some() && unsafe { ffi::AMediaMuxer_start(mx) } == ffi::media_status_t::AMEDIA_OK {
-                            muxing = true;
-                            for p in pending.drain(..) {
-                                let track = if p.audio { a_track } else { v_track };
-                                if let Some(t) = track {
-                                    write(mx, t, p.data.as_ptr(), &p.info, &self.ctl);
-                                }
-                            }
-                        } else {
-                            error = Some("No se pudo iniciar el archivo MP4.".into());
-                            break;
+                            a_track = Some(t as usize);
                         }
                     }
+                    if v_track.is_some()
+                        && unsafe { ffi::AMediaMuxer_start(mx) } == ffi::media_status_t::AMEDIA_OK
+                    {
+                        muxing = true;
+                        for p in pending.drain(..) {
+                            let track = if p.audio { a_track } else { v_track };
+                            if let Some(t) = track {
+                                write(mx, t, p.data.as_ptr(), &p.info, &self.ctl);
+                            }
+                        }
+                    } else {
+                        error = Some("No se pudo iniciar el archivo MP4.".into());
+                        break;
+                    }
+                }
             }
 
             // Listo cuando terminó el video y, si el MP4 lleva audio, también el audio.
@@ -670,10 +692,11 @@ impl Run {
                 break;
             }
             if let Some(t) = stop_at
-                && t.elapsed() > Duration::from_secs(5) {
-                    log::warn!("La grabación tardó en cerrar; se fuerza el final");
-                    break;
-                }
+                && t.elapsed() > Duration::from_secs(5)
+            {
+                log::warn!("La grabación tardó en cerrar; se fuerza el final");
+                break;
+            }
             if idle {
                 std::thread::sleep(Duration::from_millis(3));
             }
@@ -703,11 +726,19 @@ impl Run {
         if ok {
             match android::media_publish(&self.uri) {
                 Ok(()) => {
-                    self.bus.send(AppEvent::Saved { uri: self.uri.clone(), mime: "video/mp4", video: true, name: self.name.clone() });
+                    self.bus.send(AppEvent::Saved {
+                        uri: self.uri.clone(),
+                        mime: "video/mp4",
+                        video: true,
+                        name: self.name.clone(),
+                    });
                     self.bus.send(AppEvent::RecordingFinished { ok: true, message: None });
                 }
                 Err(e) => {
-                    self.bus.send(AppEvent::RecordingFinished { ok: false, message: Some(format!("No se pudo publicar el video: {e}")) });
+                    self.bus.send(AppEvent::RecordingFinished {
+                        ok: false,
+                        message: Some(format!("No se pudo publicar el video: {e}")),
+                    });
                 }
             }
         } else {

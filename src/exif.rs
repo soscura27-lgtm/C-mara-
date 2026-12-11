@@ -91,12 +91,7 @@ fn build_ifd(entries: &mut [Entry], offset: u32) -> Vec<u8> {
 
 /// Bloque APP1 completo (marcador incluido).
 pub fn build_app1(info: &ExifInfo) -> Vec<u8> {
-    let mut exif_entries = vec![Entry {
-        tag: 0x9000,
-        typ: UNDEFINED,
-        count: 4,
-        data: b"0232".to_vec(),
-    }];
+    let mut exif_entries = vec![Entry { tag: 0x9000, typ: UNDEFINED, count: 4, data: b"0232".to_vec() }];
     if !info.datetime.is_empty() {
         exif_entries.push(ascii(0x9003, &info.datetime));
         exif_entries.push(ascii(0x9004, &info.datetime));

@@ -40,5 +40,4 @@ impl Bus {
         let _ = self.tx.send(ev);
         self.waker.wake();
     }
-
 }
