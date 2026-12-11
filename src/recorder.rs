@@ -422,6 +422,7 @@ impl Run {
         // Audio capturado: (marca de tiempo del primer cuadro, muestras intercaladas).
         let mut pcm: VecDeque<(i64, Vec<i16>)> = VecDeque::new();
         let mut frames_read: i64 = 0;
+        let mut last_audio_in: u64 = 0;
         let ch = self.audio.as_ref().map(|a| a.3).unwrap_or(1).max(1) as usize;
         let rate = self.audio.as_ref().map(|a| a.2).unwrap_or(48_000).max(8000) as i64;
         let clock = if self.cfg.clock_boottime { libc::CLOCK_BOOTTIME } else { libc::CLOCK_MONOTONIC };
@@ -530,8 +531,7 @@ impl Run {
                             now.tv_sec * 1_000_000_000 + now.tv_nsec - n as i64 * 1_000_000_000 / rate
                         };
                         frames_read += n as i64;
-                        let (off, in_pause) = self.ctl.pause_offset(ts);
-                        let _ = off;
+                        let (_, in_pause) = self.ctl.pause_offset(ts);
                         if !in_pause && !self.ctl.paused.load(Ordering::Acquire) {
                             pcm.push_back((ts, read_buf[..n as usize * ch].to_vec()));
                         }
@@ -555,36 +555,39 @@ impl Run {
                     }
                     loop {
                         let Some((ts, samples)) = pcm.front_mut() else { break };
-                        let idx = unsafe { ffi::AMediaCodec_dequeueInputBuffer(codec.0, 0) };
-                        if idx < 0 {
-                            break;
-                        }
-                        idle = false;
-                        let mut cap = 0usize;
-                        let buf = unsafe { ffi::AMediaCodec_getInputBuffer(codec.0, idx as usize, &mut cap) };
-                        let frames_fit = (cap / (2 * ch)).min(samples.len() / ch);
-                        // Recorta lo que quedó antes del inicio.
+                        // Recorta lo que quedó antes del inicio del video.
                         if *ts < start {
                             let skip =
                                 (((start - *ts) * rate / 1_000_000_000) as usize).min(samples.len() / ch);
                             samples.drain(..skip * ch);
                             *ts += skip as i64 * 1_000_000_000 / rate;
                         }
-                        let frames_fit = frames_fit.min(samples.len() / ch);
-                        if buf.is_null() || frames_fit == 0 {
-                            unsafe { ffi::AMediaCodec_queueInputBuffer(codec.0, idx as usize, 0, 0, 0, 0) };
+                        if samples.len() < ch {
                             pcm.pop_front();
                             continue;
+                        }
+                        let idx = unsafe { ffi::AMediaCodec_dequeueInputBuffer(codec.0, 0) };
+                        if idx < 0 {
+                            break;
+                        }
+                        idle = false;
+                        let (off, _) = self.ctl.pause_offset(*ts);
+                        let pts_us = ((*ts - start - off).max(0) / 1000) as u64;
+                        last_audio_in = pts_us;
+                        let mut cap = 0usize;
+                        let buf = unsafe { ffi::AMediaCodec_getInputBuffer(codec.0, idx as usize, &mut cap) };
+                        let frames_fit = (cap / (2 * ch)).min(samples.len() / ch);
+                        if buf.is_null() || frames_fit == 0 {
+                            unsafe {
+                                ffi::AMediaCodec_queueInputBuffer(codec.0, idx as usize, 0, 0, pts_us, 0)
+                            };
+                            break;
                         }
                         let bytes = frames_fit * ch * 2;
                         unsafe {
                             std::ptr::copy_nonoverlapping(samples.as_ptr() as *const u8, buf, bytes);
+                            ffi::AMediaCodec_queueInputBuffer(codec.0, idx as usize, 0, bytes, pts_us, 0);
                         }
-                        let (off, _) = self.ctl.pause_offset(*ts);
-                        let pts_us = ((*ts - start - off).max(0) / 1000) as u64;
-                        unsafe {
-                            ffi::AMediaCodec_queueInputBuffer(codec.0, idx as usize, 0, bytes, pts_us, 0)
-                        };
                         samples.drain(..frames_fit * ch);
                         *ts += frames_fit as i64 * 1_000_000_000 / rate;
                         if samples.is_empty() {
@@ -597,7 +600,14 @@ impl Run {
                     let idx = unsafe { ffi::AMediaCodec_dequeueInputBuffer(codec.0, 5_000) };
                     if idx >= 0 {
                         unsafe {
-                            ffi::AMediaCodec_queueInputBuffer(codec.0, idx as usize, 0, 0, 0, FLAG_EOS)
+                            ffi::AMediaCodec_queueInputBuffer(
+                                codec.0,
+                                idx as usize,
+                                0,
+                                0,
+                                last_audio_in,
+                                FLAG_EOS,
+                            )
                         };
                         a_eos_sent = true;
                     }
